@@ -298,22 +298,43 @@ def _write_and_verify_rasters(paths: dict, out: np.ndarray, fl: np.ndarray, info
 
 
 # --- orchestration ----------------------------------------------------------------------------------------
-def _load_collection(root: Path, acquisition_directory: str):
+def _load_collection_record(root: Path, acquisition_directory: str) -> tuple[Path, dict]:
     directory = _direct_dir(root, acquisition_directory)
     doc = _read_json(_direct_file(directory, "collection.json"))
-    if doc.get("document_type") != "mapcp_boundary_collection_v1" or doc.get("usable_for_mapping") is not True:
-        raise MappingError("Collection is missing, failed validation, or not marked usable for mapping.")
+    if (
+        doc.get("document_type") != "mapcp_boundary_collection_v1"
+        or doc.get("usable_for_mapping") is not True
+    ):
+        raise MappingError(
+            "Collection is missing, failed validation, or not marked usable for mapping."
+        )
     if doc.get("classification_performed") is not False:
         raise MappingError("Unexpected collection state.")
+    return directory, doc
+
+
+def _resolve_collection_boundary(root: Path, doc: dict) -> Path:
+    boundary = _direct_file(Path(root).resolve(), doc["boundary_filename"])
+    if _digest(boundary) != doc["boundary_sha256"]:
+        raise MappingError("Boundary changed since collection.")
+    return boundary
+
+
+def resolve_acquisition_boundary(root: Path, acquisition_directory: str) -> Path:
+    """Resolve and checksum the recorded boundary without reading the source TIFF."""
+    _, doc = _load_collection_record(root, acquisition_directory)
+    return _resolve_collection_boundary(root, doc)
+
+
+def _load_collection(root: Path, acquisition_directory: str):
+    directory, doc = _load_collection_record(root, acquisition_directory)
     member = doc["extract"]["geotiff_member"]
     tif = (directory / "extract" / member).resolve()
     if (directory / "extract").resolve() not in tif.parents or not tif.is_file():
         raise MappingError("GeoTIFF path escapes or is missing.")
     if _digest(tif) != doc["extract"]["geotiff_sha256"]:
         raise MappingError("GeoTIFF changed since collection.")
-    boundary = _direct_file(Path(root).resolve(), doc["boundary_filename"])
-    if _digest(boundary) != doc["boundary_sha256"]:
-        raise MappingError("Boundary changed since collection.")
+    boundary = _resolve_collection_boundary(root, doc)
     return directory, doc, tif, boundary
 
 

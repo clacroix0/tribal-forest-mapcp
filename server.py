@@ -21,6 +21,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import BaseModel, ConfigDict, Field
 from shapely.geometry import box
 from shapely.validation import explain_validity
+from boundary_mapping import resolve_acquisition_boundary
 
 
 mcp = MCPServer("Tribal Forest MapCP")
@@ -426,7 +427,7 @@ def download_bia_land_area(object_id: int) -> dict:
     }
 
 
-@mcp.tool()
+
 def find_census_reservation_reference(boundary_name: str) -> dict:
     """
     Retrieve one exact-name Census reservation reference polygon as GeoJSON.
@@ -746,34 +747,111 @@ def _read_naip_json(endpoint: str, params: dict) -> dict:
 
     raise ToolError("NAIP request did not complete.")
 
+def _estimate_naip_boundary_tiles(boundary, service_info: dict) -> dict:
+    """Estimate rectangular export requests without fetching imagery or writing files."""
+    width = service_info.get("maxImageWidth")
+    height = service_info.get("maxImageHeight")
+    bands = service_info.get("bandCount")
+    if any(type(value) is not int or value <= 0 for value in (width, height, bands)):
+        return {
+            "status": "service_limits_unavailable",
+            "message": "Positive integer export dimensions and band count are required.",
+        }
+
+    projected = boundary.to_crs(epsg=5070)
+    geometry = projected.geometry.iloc[0]
+    if geometry.geom_type not in {"Polygon", "MultiPolygon"} or not geometry.is_valid:
+        raise ToolError("NAIP tile planning requires a valid projected polygon.")
+
+    xmin, ymin, xmax, ymax = geometry.bounds
+    if not all(math.isfinite(value) for value in (xmin, ymin, xmax, ymax)):
+        raise ToolError("Projected boundary bounds are not finite.")
+    if not math.isfinite(geometry.area) or geometry.area <= 0:
+        raise ToolError("Projected boundary must have positive finite area.")
+
+    # At 1 m output spacing, the square's width in meters equals its pixel width.
+    side = min(1_000, width, height)
+    col_start, col_stop = math.floor(xmin / side), math.ceil(xmax / side)
+    row_start, row_stop = math.floor(ymin / side), math.ceil(ymax / side)
+    candidates = (col_stop - col_start) * (row_stop - row_start)
+    candidate_limit = 20_000
+    plan = {
+        "output_crs": "EPSG:5070",
+        "proposed_pixel_size_m": 1,
+        "tile_width_px": side,
+        "tile_height_px": side,
+        "grid_origin_epsg_5070": [0, 0],
+        "reported_service_band_count": bands,
+        "assumed_bytes_per_sample": 1,
+        "candidate_grid_cells": candidates,
+        "candidate_grid_cell_limit": candidate_limit,
+        "tile_count": None,
+        "estimated_uncompressed_pixel_bytes": None,
+    }
+    if candidates > candidate_limit:
+        return {
+            **plan,
+            "status": "planning_limit_exceeded",
+            "message": "No tile count estimated; extent and resolution were not reduced.",
+        }
+
+    tile_count = 0
+    for row in range(row_start, row_stop):
+        for col in range(col_start, col_stop):
+            tile = box(col * side, row * side, (col + 1) * side, (row + 1) * side)
+            if geometry.intersects(tile) and geometry.intersection(tile).area > 0:
+                tile_count += 1
+
+    return {
+        **plan,
+        "status": "estimate_only",
+        "tile_count": tile_count,
+        "estimated_uncompressed_pixel_bytes": tile_count * side * side * bands,
+    }
 
 @mcp.tool()
-def inspect_naip_coverage(boundary_filename: str) -> dict:
-    """
-    Inspect public USDA NAIP imagery service metadata and catalog overlap for
-    one validated MapCP boundary.
+def inspect_naip_coverage(
+    boundary_filename: str | None = None,
+    acquisition_directory: str | None = None,
+) -> dict:
+    """Inspect USDA NAIP metadata and catalog overlap; download no imagery.
 
-    This tool retrieves no imagery pixels. It reports service metadata and a
-    bounded set of imagery catalog items intersecting the boundary envelope.
-    Catalog overlap does not prove complete boundary coverage or a single
-    uniform image acquisition date.
+    Supply exactly one input. A generated boundary filename runs the existing
+    catalog inspection. A completed boundary acquisition ID verifies the
+    recorded boundary and also estimates a tiled imagery export.
+
+    Writes a local JSON report. Catalog overlap and tile estimates do not
+    establish complete imagery coverage, geographic approval, or permission
+    to download imagery.
     """
-    if not re.fullmatch(
-        r"[a-z0-9_]+_\d{8}T\d{12}Z\.geojson",
-        boundary_filename,
-    ):
+    if (boundary_filename is None) == (acquisition_directory is None):
         raise ToolError(
-            "Use the generated boundary GeoJSON filename only, not a full path."
+            "Supply exactly one of boundary_filename or acquisition_directory."
         )
 
     folder = OUTPUT_FOLDER.resolve()
-    boundary_path = (folder / boundary_filename).resolve()
-
-    if boundary_path.parent != folder:
-        raise ToolError("Boundary must remain inside the outputs folder.")
-
-    if not boundary_path.is_file():
-        raise ToolError("Boundary GeoJSON was not found in outputs.")
+    if acquisition_directory is not None:
+        if not re.fullmatch(r"bacq_[A-Za-z0-9_-]{1,115}", acquisition_directory):
+            raise ToolError("Use the exact acquisition-directory ID, not a path.")
+        try:
+            boundary_path = resolve_acquisition_boundary(folder, acquisition_directory)
+        except (OSError, ValueError, KeyError, TypeError) as error:
+            return {
+                "status": "failed",
+                "stage": "resolve_acquisition_boundary",
+                "error": str(error),
+                "imagery_downloaded": False,
+            }
+    else:
+        if not re.fullmatch(r"[a-z0-9_]+_\d{8}T\d{12}Z\.geojson", boundary_filename):
+            raise ToolError(
+                "Use the generated boundary GeoJSON filename only, not a full path."
+            )
+        boundary_path = (folder / boundary_filename).resolve()
+        if boundary_path.parent != folder:
+            raise ToolError("Boundary must remain inside the outputs folder.")
+        if not boundary_path.is_file():
+            raise ToolError("Boundary GeoJSON was not found in outputs.")
 
     try:
         boundary = gpd.read_file(boundary_path)
@@ -868,6 +946,10 @@ def inspect_naip_coverage(boundary_filename: str) -> dict:
             "error": identify_result["error"],
             "imagery_downloaded": False,
         }
+
+    tile_estimate = None
+    if acquisition_directory is not None:
+        tile_estimate = _estimate_naip_boundary_tiles(boundary, service_info)
 
     catalog_items = identify_result.get("catalogItems") or {}
     catalog_features = catalog_items.get("features") or []
@@ -983,6 +1065,16 @@ def inspect_naip_coverage(boundary_filename: str) -> dict:
             "It does not establish ownership, trust status, jurisdiction, legal access, or forestry management authority.",
         ],
     }
+
+    if acquisition_directory is not None:
+        report["acquisition_directory"] = acquisition_directory
+        report["tile_estimate"] = tile_estimate
+        report["review_flags"].append(
+            "Tile planning uses the recorded acquisition polygon. This is not "
+            "download approval or proof of imagery coverage. Estimated bytes "
+            "assume 8-bit bands and count whole rectangles, not compressed "
+            "transfer size or disk requirements."
+        )
 
     report_path.write_text(
         json.dumps(report, indent=2),
@@ -2583,7 +2675,7 @@ def submit_landfire_sample_job(
         "review_flags": job_manifest["review_flags"],
     }
 
-@mcp.tool()
+
 def prepare_landfire_v2_sample_request(
     naip_manifest_filename: str,
 ) -> dict:
@@ -2935,7 +3027,7 @@ def prepare_landfire_v2_sample_request(
         "review_flags": review_flags,
     }
 
-@mcp.tool()
+
 def submit_landfire_v2_sample_job(
         prepared_request_filename: str,
         request_contact_email: str,
@@ -3786,7 +3878,7 @@ def recover_landfire_v2_job_manifest(
         "review_flags": recovery_manifest["review_flags"],
     }
 
-@mcp.tool()
+
 def check_landfire_v2_sample_job(
     job_manifest_filename: str,
 ) -> dict:
@@ -4114,7 +4206,7 @@ def check_landfire_v2_sample_job(
         "review_flags": status_report["review_flags"],
     }
 
-@mcp.tool()
+
 def collect_landfire_v2_sample_result(
     status_report_filename: str,
     collection_approval: Literal[
@@ -7152,6 +7244,19 @@ from configuration_browser_mcp import register_configuration_browser_tools
 
 register_configuration_browser_tools(mcp, OUTPUT_FOLDER, _PROJECT_DATA_DIR)
 
+from naip_export import NaipExportPlanRequest, build_naip_export_plan
+
+
+@mcp.tool()
+def plan_naip_export(request: NaipExportPlanRequest) -> dict:
+    """Plan a tiled NAIP export for a saved boundary using an allowlisted source.
+
+    Reads public ImageServer metadata only. Downloads no imagery pixels,
+    writes no files, and does not verify coverage or authorize export.
+    Use service_spacing to plan in the service's reported projected grid
+    units, or explicit with pixel_size_m to plan in EPSG:5070.
+    """
+    return build_naip_export_plan(OUTPUT_FOLDER, request)
 
 if __name__ == "__main__":
     mcp.run(transport="stdio")

@@ -318,6 +318,40 @@ def create(project, preview_result, **kw):
                                       crosswalk_filename=CW_NAME)
     return bm.create_boundary_mapping(outputs, request, pdata)
 
+def test_resolve_acquisition_boundary_does_not_require_tiff(project):
+    outputs, _, _, tif, boundary = project
+    tif.unlink()
+
+    assert bm.resolve_acquisition_boundary(outputs, ACQ) == boundary.resolve()
+
+
+@pytest.mark.parametrize(
+    "problem, expected_error",
+    [
+        ("missing", "Missing or escaping file"),
+        ("changed", "Boundary changed since collection"),
+        ("outside_outputs", "Missing or escaping file"),
+    ],
+)
+def test_resolve_acquisition_boundary_rejects_bad_boundary(
+    project, problem, expected_error
+):
+    outputs, _, acq, _, boundary = project
+
+    if problem == "missing":
+        boundary.unlink()
+    elif problem == "changed":
+        boundary.write_bytes(boundary.read_bytes() + b"\n")
+    else:
+        outside = outputs.parent / "outside_boundary.geojson"
+        outside.write_bytes(boundary.read_bytes())
+        record = acq / "collection.json"
+        doc = json.loads(record.read_text(encoding="utf-8"))
+        doc["boundary_filename"] = f"../{outside.name}"
+        record.write_text(json.dumps(doc), encoding="utf-8")
+
+    with pytest.raises(bm.MappingError, match=expected_error):
+        bm.resolve_acquisition_boundary(outputs, ACQ)
 
 def test_preview_writes_only_a_small_report(project):
     result = preview(project)

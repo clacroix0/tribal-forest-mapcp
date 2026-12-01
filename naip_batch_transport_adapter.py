@@ -93,33 +93,9 @@ def _run_arizona_batch_transport(
     projected_boundary = boundary.to_crs(crs).iloc[0]
 
     def prepare_response(request):
-        tile_id = request["tile_id"]
-        window = request["request_window"]
-        delivery = request["delivery_window"]
-        rows, cols = _window_slices(delivery, window)
-
-        body = fetch(
-            request["url"], dict(request["query"]), MAX_BODY_BYTES_PER_TILE
-        )
-        if not isinstance(body, bytes) or not 0 < len(body) <= MAX_BODY_BYTES_PER_TILE:
-            raise NaipProbeError(f"{tile_id}: invalid NAIP response body.")
-
-        pixels, source_valid = _read_tile(
-            body,
-            side=tile_id,
-            window=window,
-            base=base,
-            crs=crs,
-            bands=4,
-            dtype="uint8",
-        )
-        return _clip_delivery_window(
-            side=tile_id,
-            pixels=pixels,
-            source_valid=source_valid,
-            rows=rows,
-            cols=cols,
-            window=delivery,
+        return _prepare_arizona_naip_response(
+            request,
+            fetch=fetch,
             base=base,
             crs=crs,
             projected_boundary=projected_boundary,
@@ -162,4 +138,127 @@ def _run_live_arizona_naip_pilot(
         clock=clock,
         wait=wait,
         live_min_start_interval=min_start_interval_seconds,
+    )
+
+def _prepare_arizona_naip_response(
+    request, *, fetch, base, crs, projected_boundary
+):
+    tile_id = request["tile_id"]
+    window = request["request_window"]
+    delivery = request["delivery_window"]
+    rows, cols = _window_slices(delivery, window)
+
+    body = fetch(
+        request["url"], dict(request["query"]), MAX_BODY_BYTES_PER_TILE
+    )
+    if not isinstance(body, bytes) or not 0 < len(body) <= MAX_BODY_BYTES_PER_TILE:
+        raise NaipProbeError(f"{tile_id}: invalid NAIP response body.")
+
+    pixels, source_valid = _read_tile(
+        body,
+        side=tile_id,
+        window=window,
+        base=base,
+        crs=crs,
+        bands=4,
+        dtype="uint8",
+    )
+    return _clip_delivery_window(
+        side=tile_id,
+        pixels=pixels,
+        source_valid=source_valid,
+        rows=rows,
+        cols=cols,
+        window=delivery,
+        base=base,
+        crs=crs,
+        projected_boundary=projected_boundary,
+    )
+
+def _run_arizona_full_job_transport(
+    job,
+    *,
+    expected_job_sha256,
+    segment_numbers,
+    boundary_root,
+    min_start_interval_seconds,
+    fetch,
+    clock,
+    wait,
+):
+    """Prepare full-job tiles with one pacing clock across segments.
+
+    Transport is injected. This internal adapter does not authorize network
+    requests or production writes.
+    """
+    from copy import deepcopy
+    import math
+
+    from naip_full_job import _fingerprint, _write_arizona_naip_segments
+
+    job = deepcopy(job)
+    if _fingerprint(job) != expected_job_sha256:
+        raise NaipProbeError("Job differs from the expected fingerprint.")
+    if (
+        job.get("document_type") != "mapcp_arizona_naip_full_job_v1"
+        or job.get("source_id") != "az_naip_2023"
+    ):
+        raise NaipProbeError("Expected an Arizona NAIP full job.")
+    if (
+        type(min_start_interval_seconds) not in (int, float)
+        or not math.isfinite(min_start_interval_seconds)
+        or min_start_interval_seconds <= 0
+    ):
+        raise NaipProbeError("Expected a positive, finite request interval.")
+
+    filename = job.get("boundary_filename")
+    if (
+        not isinstance(filename, str)
+        or not filename.endswith(".geojson")
+        or any(c in filename for c in "/\\:")
+    ):
+        raise NaipProbeError("Expected a boundary filename, not a path.")
+
+    boundary, actual_sha = _load_boundary(Path(boundary_root), filename)
+    if actual_sha != job["boundary_sha256"]:
+        raise NaipProbeError("Boundary fingerprint differs from the reviewed job.")
+
+    grid = job["grid"]
+    crs = CRS.from_epsg(3857)
+    if CRS.from_user_input(grid["output_crs"]) != crs:
+        raise NaipProbeError("Expected the reviewed Arizona EPSG:3857 grid.")
+    
+    base = _grid_transform(grid)
+    projected_boundary = boundary.to_crs(crs).iloc[0]
+
+    last_started = None
+
+    def paced_fetch(url, query, max_body_bytes):
+        nonlocal last_started
+        if last_started is not None:
+            earliest = last_started + min_start_interval_seconds
+            remaining = earliest - clock()
+            if remaining > 0:
+                wait(remaining)
+            if clock() < earliest:
+                raise NaipProbeError(
+                    "Pacing wait ended before the next request was allowed."
+                )
+        last_started = clock()
+        return fetch(url, query, max_body_bytes)
+
+    def prepare(request):
+        return _prepare_arizona_naip_response(
+            request,
+            fetch=paced_fetch,
+            base=base,
+            crs=crs,
+            projected_boundary=projected_boundary,
+        )
+
+    return _write_arizona_naip_segments(
+        job,
+        expected_job_sha256=expected_job_sha256,
+        segment_numbers=segment_numbers,
+        prepare_tile=prepare,
     )

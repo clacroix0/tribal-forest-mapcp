@@ -64,3 +64,8 @@ project_data/*
 
 # Local manual backup
 /cover_type_generalizationbackup.py
+# Local run data and scratch notes (never commit)
+/outputs/
+/quarantine_naip_pechanga/
+/combine tiles.txt
+/run MCP server.txt

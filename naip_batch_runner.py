@@ -133,3 +133,109 @@ def run_local_naip_tiles(run_dir: Path, *, run_spec: dict, prepare_tile) -> dict
         "written_tile_ids": written,
         "tiles": [completed[tile_id] for tile_id in tile_ids],
     }
+
+def inspect_local_naip_tiles(run_dir: Path, *, run_spec: dict) -> dict:
+    """Inspect one expected segment without writing or fetching any files."""
+    ids = run_spec["tile_ids"]
+    if (
+        not isinstance(ids, list)
+        or not ids
+        or any(
+            not isinstance(tile_id, str)
+            or re.fullmatch(r"r[0-9]{1,12}_c[0-9]{1,12}", tile_id) is None
+            for tile_id in ids
+        )
+        or len(set(ids)) != len(ids)
+    ):
+        raise NaipProbeError("Expected distinct grid-relative tile IDs.")
+
+    plan_bytes = _json_bytes({"version": 1, "run_spec": run_spec})
+    plan_sha = sha256(plan_bytes).hexdigest()
+    run_dir = Path(run_dir)
+    root = run_dir.parent
+
+    def segment_blocked(reason):
+        return {
+            "segment_error": reason,
+            "verified": [],
+            "pending": [],
+            "blocked": {tile_id: reason for tile_id in ids},
+        }
+
+    if root.is_symlink() or not root.is_dir():
+        return segment_blocked("Expected an existing, non-symlink segment parent.")
+    if run_dir.is_symlink() or (run_dir.exists() and not run_dir.is_dir()):
+        return segment_blocked("Invalid segment directory.")
+
+    allowed = {"plan.json", "plan.json.pending"}
+    for tile_id in ids:
+        allowed.update((
+            f"{tile_id}.tif",
+            f"{tile_id}.complete.json",
+            f"{tile_id}.pending.tif",
+            f"{tile_id}.complete.json.pending",
+        ))
+
+    try:
+        entries = {}
+        if run_dir.is_dir():
+            for entry in run_dir.iterdir():
+                if (
+                    entry.name not in allowed
+                    or entry.is_symlink()
+                    or not entry.is_file()
+                ):
+                    return segment_blocked(f"Unexpected run entry: {entry.name}")
+                entries[entry.name] = entry
+
+        if "plan.json.pending" in entries:
+            return segment_blocked("Unfinished plan publication.")
+        saved_plan = entries.get("plan.json")
+        if saved_plan is None and entries:
+            return segment_blocked("Run artifacts exist without a saved plan.")
+        if saved_plan is not None and saved_plan.read_bytes() != plan_bytes:
+            return segment_blocked("Saved run plan differs from the expected plan.")
+    except OSError as exc:
+        return segment_blocked(f"Cannot inspect segment: {exc.strerror or type(exc).__name__}")
+
+    result = {"segment_error": None, "verified": [], "pending": [], "blocked": {}}
+    for tile_id in ids:
+        marker = root / f".{run_dir.name}.{tile_id}.attempt"
+        tif = entries.get(f"{tile_id}.tif")
+        receipt = entries.get(f"{tile_id}.complete.json")
+        try:
+            if marker.is_symlink() or (marker.exists() and not marker.is_file()):
+                raise NaipProbeError("Invalid attempt marker.")
+            if (
+                f"{tile_id}.pending.tif" in entries
+                or f"{tile_id}.complete.json.pending" in entries
+            ):
+                raise NaipProbeError("Unfinished tile publication.")
+            if tif is None and receipt is None:
+                if marker.exists():
+                    raise NaipProbeError("Attempt recorded without verified completion.")
+                result["pending"].append(tile_id)
+                continue
+            if tif is None or receipt is None:
+                raise NaipProbeError("Incomplete TIFF and receipt pair.")
+            record = json.loads(receipt.read_bytes())
+            if (
+                not isinstance(record, dict)
+                or record.get("tile_id") != tile_id
+                or record.get("plan_sha256") != plan_sha
+                or type(record.get("exterior_pixels")) is not int
+                or record["exterior_pixels"] < 0
+                or type(record.get("interior_nodata_pixels")) is not int
+                or record["interior_nodata_pixels"] != 0
+            ):
+                raise NaipProbeError("Receipt does not match the plan or zero-NoData policy.")
+            if record.get("tiff_sha256") != _sha256_file(tif):
+                raise NaipProbeError("TIFF checksum differs from completion receipt.")
+        except NaipProbeError as exc:
+            result["blocked"][tile_id] = str(exc)
+        except (OSError, ValueError):
+            result["blocked"][tile_id] = "Cannot read TIFF or completion receipt."
+        else:
+            result["verified"].append(tile_id)
+
+    return result

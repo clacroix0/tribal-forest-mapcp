@@ -129,3 +129,48 @@ def test_restart_refuses_inconsistent_state(
         )
 
     assert {path.name: path.read_bytes() for path in tmp_path.iterdir()} == before
+
+def test_inspect_local_naip_tiles_interruption(tmp_path):
+    import naip_batch_runner as runner
+
+    run_dir = tmp_path / "segment"
+    complete, interrupted, untouched = "r0_c0", "r0_c2048", "r0_c4096"
+    spec = {"tile_ids": [complete, interrupted, untouched]}
+
+    fresh = runner.inspect_local_naip_tiles(run_dir, run_spec=spec)
+    assert fresh["pending"] == spec["tile_ids"]
+    assert not run_dir.exists()
+
+    run_dir.mkdir()
+    plan = runner._json_bytes({"version": 1, "run_spec": spec})
+    (run_dir / "plan.json").write_bytes(plan)
+    tif = run_dir / f"{complete}.tif"
+    tif.write_bytes(b"synthetic TIFF bytes")
+    (run_dir / f"{complete}.complete.json").write_bytes(runner._json_bytes({
+        "tile_id": complete,
+        "plan_sha256": runner.sha256(plan).hexdigest(),
+        "tiff_sha256": runner._sha256_file(tif),
+        "exterior_pixels": 0,
+        "interior_nodata_pixels": 0,
+    }))
+    for tile_id in (complete, interrupted):
+        (tmp_path / f".segment.{tile_id}.attempt").write_text(
+            "synthetic attempt\n", encoding="utf-8"
+        )
+
+    def snapshot():
+        return {p.relative_to(tmp_path): p.read_bytes()
+                for p in tmp_path.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    result = runner.inspect_local_naip_tiles(run_dir, run_spec=spec)
+    assert result["segment_error"] is None
+    assert result["verified"] == [complete]
+    assert result["pending"] == [untouched]
+    assert list(result["blocked"]) == [interrupted]
+    assert snapshot() == before
+
+    tif.write_bytes(b"changed")
+    result = runner.inspect_local_naip_tiles(run_dir, run_spec=spec)
+    assert result["verified"] == []
+    assert "checksum" in result["blocked"][complete]

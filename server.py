@@ -7258,5 +7258,303 @@ def plan_naip_export(request: NaipExportPlanRequest) -> dict:
     """
     return build_naip_export_plan(OUTPUT_FOLDER, request)
 
+@mcp.tool()
+def check_naip_imagery_job(job_id: str) -> dict:
+    """Report local file progress for the known Havasupai NAIP job.
+
+    Does not contact AZGeo, write files, or verify imagery. Counts are
+    approximate while the downloader is publishing files.
+    """
+    from pathlib import Path
+    import re
+
+    known_job = "havasupai_naip_fullgrid_v1"
+    if job_id != known_job:
+        raise ToolError(f"Unknown NAIP job ID. Use {known_job}.")
+
+    root = Path(OUTPUT_FOLDER).resolve()
+    job_dir = root / known_job
+    if job_dir.is_symlink() or job_dir.resolve().parent != root:
+        raise ToolError("Invalid NAIP job directory.")
+    if job_dir.exists() and not job_dir.is_dir():
+        raise ToolError("NAIP job location is not a directory.")
+
+    expected_windows = 6262
+    expected_segments = 1567
+    attempt_pattern = re.compile(
+        r"\.(segment_[0-9]{4})\.(r[0-9]{1,12}_c[0-9]{1,12})\.attempt"
+    )
+    receipt_pattern = re.compile(
+        r"(r[0-9]{1,12}_c[0-9]{1,12})\.complete\.json"
+    )
+
+    attempts = 0
+    published_pairs = 0
+    segments_present = 0
+    output_present = job_dir.is_dir()
+
+    if output_present:
+        try:
+            for entry in job_dir.iterdir():
+                match = attempt_pattern.fullmatch(entry.name)
+                if (
+                    match
+                    and 1 <= int(match[1][-4:]) <= expected_segments
+                    and not entry.is_symlink()
+                    and entry.is_file()
+                ):
+                    attempts += 1
+
+            for number in range(1, expected_segments + 1):
+                segment = job_dir / f"segment_{number:04d}"
+                if segment.is_symlink() or not segment.is_dir():
+                    continue
+                segments_present += 1
+                for receipt in segment.iterdir():
+                    match = receipt_pattern.fullmatch(receipt.name)
+                    if not match or receipt.is_symlink() or not receipt.is_file():
+                        continue
+                    tif = segment / f"{match[1]}.tif"
+                    if not tif.is_symlink() and tif.is_file():
+                        published_pairs += 1
+        except OSError:
+            raise ToolError("Could not read NAIP progress; try again later.") from None
+
+    return {
+        "job_id": known_job,
+        "output_directory_present": output_present,
+        "expected_segments": expected_segments,
+        "expected_windows": expected_windows,
+        "segment_directories_present": segments_present,
+        "attempt_markers_present": attempts,
+        "tiff_receipt_pairs_present": published_pairs,
+        "note": (
+            "File counts only. This does not verify checksums or coverage, "
+            "or determine whether the downloader is still running."
+        ),
+    }
+
+from review_naip_draft import review_naip_draft as _review_saved_naip_draft
+
+
+class SavedNaipDraftReviewRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    plan_id: str = Field(
+        min_length=32,
+        max_length=32,
+        pattern=r"^[0-9a-f]{32}$",
+        description="Exact plan ID from the original prepare receipt.",
+    )
+    sha256: str = Field(
+        min_length=64,
+        max_length=64,
+        pattern=r"^[0-9a-f]{64}$",
+        description="Exact SHA-256 from the original prepare receipt.",
+    )
+
+
+@mcp.tool()
+def review_saved_naip_draft(request: SavedNaipDraftReviewRequest) -> dict:
+    """Verify one saved NAIP draft and report whether its boundary still matches.
+
+    Use the plan ID and SHA-256 from the original prepare receipt.
+    Reads only from this server's configured outputs. Reports saved-draft
+    integrity separately from current-boundary status. Does not write files,
+    contact imagery services, authorize execution, or start a download.
+    """
+    try:
+        return _review_saved_naip_draft(
+            OUTPUT_FOLDER / "naip_review_drafts",
+            request.plan_id,
+            request.sha256,
+            outputs_root=OUTPUT_FOLDER,
+        )
+    except (OSError, ValueError, KeyError, TypeError):
+        return {
+            "status": "draft_review_refused",
+            "message": (
+                "Could not verify the saved draft in this server runtime. "
+                "Check the plan ID and SHA-256 against the original prepare "
+                "receipt and confirm that the draft is in the review folder."
+            ),
+            "execution_authorized": False,
+            "coverage_verified": False,
+        }
+
+def start_naip_export(outputs_root, plan_id: str, expected_sha256: str) -> dict:
+    """Internal only: check a saved USDA draft without starting an export."""
+    from naip_usda_preflight import preflight_usda_naip
+    from approve_naip_start import approval_status
+
+    report = preflight_usda_naip(outputs_root, plan_id, expected_sha256)
+    return {
+        **report,
+        "status": "start_blocked",
+        "blockers": list(dict.fromkeys([
+            *report["blockers"],
+            "live_execution_disabled",
+        ])),
+        "execution_authorized": False,
+        "coverage_verified": False,
+        "approval_status": approval_status(outputs_root, report),
+    }
+
+class NaipExportPreflightRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    plan_id: str = Field(
+        pattern=r"^[0-9a-f]{32}$",
+        description="Exact plan ID returned when the USDA NAIP draft was prepared.",
+    )
+    expected_sha256: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="Exact SHA-256 from the draft receipt, not a completed-job checksum.",
+    )
+
+
+@mcp.tool()
+def preflight_naip_export(request: NaipExportPreflightRequest) -> dict:
+    """Check a saved USDA NAIP draft and report blockers.
+
+    This tool cannot start an export, authorize execution, or verify imagery coverage.
+    """
+    return start_naip_export(
+        OUTPUT_FOLDER,
+        request.plan_id,
+        request.expected_sha256,
+    )
+
+from naip_run_progress import count_naip_run_progress
+
+
+class NaipExportProgressRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    plan_id: str = Field(
+        pattern=r"^[0-9a-f]{32}$",
+        description="Exact plan ID from the saved USDA NAIP draft.",
+    )
+    expected_sha256: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="Exact SHA-256 from the draft receipt.",
+    )
+
+
+@mcp.tool()
+def check_naip_export_progress(request: NaipExportProgressRequest) -> dict:
+    """Report local tile progress for one saved USDA NAIP plan.
+
+    Reads the saved draft and counts finished tiles in its run folder.
+    Does not contact imagery services, write files, verify checksums, or
+    verify coverage. Counts are approximate while a run is writing files.
+    """
+    from pathlib import Path
+    from naip_reviewed_plan import load_naip_plan_draft
+    from naip_usda_mcp_run import read_run_status
+
+    try:
+        draft = load_naip_plan_draft(
+            OUTPUT_FOLDER / "naip_review_drafts",
+            request.plan_id,
+            expected_sha256=request.expected_sha256,
+        )
+        segments = {
+            group["segment_number"]: [item["tile_id"] for item in group["requests"]]
+            for group in draft["request_groups"]
+        }
+        run_dir = Path(OUTPUT_FOLDER).resolve() / f"{draft['destination_id']}_full_run1"
+        counts = count_naip_run_progress(run_dir, segments)
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ToolError(
+            "Could not read progress for this saved draft. "
+            "Check the plan ID and SHA-256."
+        ) from None
+    return {
+        "plan_id": request.plan_id,
+        **counts,
+        "run_status": read_run_status(OUTPUT_FOLDER, draft["destination_id"]),
+        "note": (
+            "File counts only. This does not verify imagery content, "
+            "checksums, or coverage, or show whether a run is still going."
+        ),
+    }
+
+from naip_usda_mcp_run import start_full_run
+
+
+class NaipExportRunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    plan_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+
+
+@mcp.tool()
+def run_naip_export(request: NaipExportRunRequest) -> dict:
+    """Start the full USDA NAIP download for one saved, locally approved plan.
+
+    Refuses unless a matching approval receipt was recorded and the run folder
+    does not exist. Sends many requests to USDA in the background.
+    Does not verify coverage. Track it with check_naip_export_progress.
+    """
+    try:
+        return start_full_run(
+            OUTPUT_FOLDER, request.plan_id, request.expected_sha256
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise ToolError(f"NAIP run not started: {exc}") from None
+    except (OSError, KeyError, TypeError):
+        raise ToolError("NAIP run not started: could not verify the saved plan.") from None
+
+from approve_naip_start import record_approval
+
+
+class NaipRunApprovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    plan_id: str = Field(pattern=r"^[0-9a-f]{32}$")
+    expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
+    confirmation: str = Field(
+        description="Type exactly APPROVE to record approval for this plan."
+    )
+
+
+@mcp.tool()
+def approve_naip_run(request: NaipRunApprovalRequest) -> dict:
+    """Record approval for one saved USDA NAIP plan, after you review its workload.
+
+    Records approval only. Does not contact USDA or start a run.
+    Start the run afterward with run_naip_export.
+    """
+    if request.confirmation != "APPROVE":
+        raise ToolError("Approval not recorded: confirmation must be exactly APPROVE.")
+    try:
+        return record_approval(OUTPUT_FOLDER, request.plan_id, request.expected_sha256)
+    except ValueError as exc:
+        raise ToolError(f"Approval not recorded: {exc}") from None
+    except OSError:
+        raise ToolError("Approval not recorded: could not write the receipt.") from None
+
+from naip_usda_mcp_run import resume_full_run
+
+
+@mcp.tool()
+def resume_naip_export(request: NaipExportRunRequest) -> dict:
+    """Resume a stopped USDA NAIP run for one saved, locally approved plan.
+
+    Reuses tiles that already verify and fetches only unfinished ones.
+    Refuses if the run folder is missing or was written to in the last
+    2 minutes. Does not verify coverage.
+    """
+    try:
+        return resume_full_run(
+            OUTPUT_FOLDER, request.plan_id, request.expected_sha256
+        )
+    except (ValueError, RuntimeError) as exc:
+        raise ToolError(f"NAIP run not resumed: {exc}") from None
+    except (OSError, KeyError, TypeError):
+        raise ToolError("NAIP run not resumed: could not verify the saved plan.") from None
+
 if __name__ == "__main__":
     mcp.run(transport="stdio")

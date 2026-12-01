@@ -236,6 +236,101 @@ def build_naip_batch_manifest(
         "batches": batches,
     }
 
+def build_arizona_naip_segments(manifest: dict) -> list[dict]:
+    """Partition a four-band U8 manifest without changing any tile window."""
+    from copy import deepcopy
+
+    max_requests = 4
+    max_pixel_bytes = 32 * 1024**2
+    segments = []
+    seen = set()
+    total_bytes = 0
+
+    batches = manifest["batches"]
+    if len(batches) != manifest["batch_count"]:
+        raise NaipPlanError("Manifest batch count differs from its contents.")
+
+    for batch_number, batch in enumerate(batches, start=1):
+        if batch["batch_number"] != batch_number or not batch["tiles"]:
+            raise NaipPlanError("Invalid manifest batch order or empty batch.")
+
+        segment = None
+        batch_bytes = 0
+        for tile in batch["tiles"]:
+            tile_id = tile["tile_id"]
+            window = tile["request_window"]
+            row, col = window["row_off"], window["col_off"]
+            width, height = window["width_px"], window["height_px"]
+            tile_bytes = tile["requested_pixel_bytes"]
+            if (
+                any(type(n) is not int for n in (row, col, width, height))
+                or row < 0
+                or col < 0
+                or not 1 <= width <= 2048
+                or not 1 <= height <= 1024
+                or tile_id != f"r{row}_c{col}"
+                or tile_id in seen
+                or tile["delivery_window"] != window
+                or type(tile_bytes) is not int
+                or tile_bytes != width * height * 4
+                or tile_bytes > max_pixel_bytes
+            ):
+                raise NaipPlanError(f"Invalid or duplicate manifest tile: {tile_id}.")
+
+            if (
+                segment is None
+                or len(segment["tiles"]) == max_requests
+                or segment["requested_pixel_bytes"] + tile_bytes > max_pixel_bytes
+            ):
+                segment = {
+                    "segment_number": len(segments) + 1,
+                    "manifest_batch_number": batch_number,
+                    "requested_pixel_bytes": 0,
+                    "tiles": [],
+                }
+                segments.append(segment)
+
+            segment["tiles"].append(deepcopy(tile))
+            segment["requested_pixel_bytes"] += tile_bytes
+            batch_bytes += tile_bytes
+            seen.add(tile_id)
+
+        if (
+            batch_bytes != batch["requested_pixel_bytes"]
+            or batch_bytes > manifest["batch_pixel_byte_budget"]
+        ):
+            raise NaipPlanError("Manifest batch byte total is inconsistent.")
+        total_bytes += batch_bytes
+
+    if (
+        not segments
+        or len(seen) != manifest["tile_count"]
+        or total_bytes != manifest["requested_pixel_bytes"]
+    ):
+        raise NaipPlanError("Segment totals differ from the full manifest.")
+
+    return segments
+
+def build_arizona_naip_segment_requests(plan: GridPlan) -> list[dict]:
+    """Build ordered, bounded Arizona request groups in memory only."""
+    manifest = build_naip_batch_manifest(plan, bytes_per_pixel=4)
+    result = []
+
+    for segment in build_arizona_naip_segments(manifest):
+        batch_number = segment["manifest_batch_number"]
+        requests = _build_arizona_naip_requests(
+            plan, [(batch_number, tile) for tile in segment["tiles"]]
+        )
+        result.append({
+            "segment_number": segment["segment_number"],
+            "manifest_batch_number": batch_number,
+            "request_count": len(requests),
+            "requested_pixel_bytes": segment["requested_pixel_bytes"],
+            "requests": requests,
+        })
+
+    return result
+
 def draft_arizona_naip_batch(
     plan: GridPlan,
     *,
@@ -310,61 +405,7 @@ def draft_arizona_naip_batch(
     if total_bytes > max_requested_bytes:
         raise NaipPlanError("Selection exceeds the draft byte limit.")
 
-    endpoint = SOURCES["az_naip_2023"][0].rstrip("/") + "/exportImage"
-    mosaic_rule = json.dumps(
-        {"mosaicMethod": "esriMosaicNorthwest"}, separators=(",", ":")
-    )
-    requests = []
-    for batch_number, tile in windows:
-        window = tile["request_window"]
-        row, col = window["row_off"], window["col_off"]
-        width, height = window["width_px"], window["height_px"]
-        if (
-            row < 0
-            or col < 0
-            or not 1 <= width <= 2048
-            or not 1 <= height <= 1024
-            or col + width > plan.width
-            or row + height > plan.height
-            or tile["delivery_window"] != window
-        ):
-            raise NaipPlanError("Selected manifest window is inconsistent or out of grid.")
-
-        size = plan.pixel_size
-        expected_bounds = (
-            plan.west + col * size,
-            plan.north - (row + height) * size,
-            plan.west + (col + width) * size,
-            plan.north - row * size,
-        )
-        # plan_grid computes from integer offsets before multiplying. Allow
-        # floating-point roundoff, but never substitute a different bbox.
-        if any(
-            not math.isclose(actual, expected, rel_tol=0.0, abs_tol=size * 1e-6)
-            for actual, expected in zip(window["bounds_wsen"], expected_bounds, strict=True)
-        ):
-            raise NaipPlanError("Selected manifest bounds differ from the grid.")
-
-        requests.append({
-            "tile_id": tile["tile_id"],
-            "manifest_batch_number": batch_number,
-            "method": "GET",
-            "url": endpoint,
-            "query": {
-                "f": "image",
-                "bbox": ",".join(repr(float(v)) for v in window["bounds_wsen"]),
-                "bboxSR": "3857",
-                "imageSR": "3857",
-                "size": f"{width},{height}",
-                "format": "tiff",
-                "pixelType": "U8",
-                "interpolation": "RSP_BilinearInterpolation",
-                "mosaicRule": mosaic_rule,
-            },
-            "expected_uncompressed_pixel_bytes": tile["requested_pixel_bytes"],
-            "request_window": window,
-            "delivery_window": tile["delivery_window"],
-        })
+    requests = _build_arizona_naip_requests(plan, windows)
 
     draft = {
         "document_type": "mapcp_arizona_naip_batch_draft_v1",
@@ -399,7 +440,7 @@ MAX_METADATA_BYTES = 1_000_000
 SOURCES = {
     "usda_naip_conus": (
         "https://apps.geo.fpac.usda.gov/geo-imagery/rest/services"
-        "/naip/CONUS/ImageServer",
+        "/naip/conus_naip/ImageServer",
         "CONUS mosaic; acquisition year is not pinned.",
     ),
     "az_naip_2023": (
@@ -407,6 +448,121 @@ SOURCES = {
         "Arizona 2023 service; individual pixel dates are not verified.",
     ),
 }
+
+def _build_arizona_naip_requests(
+    plan: GridPlan, windows: list[tuple[int, dict]]
+) -> list[dict]:
+    """Build exact Arizona exportImage requests from selected manifest windows."""
+
+    endpoint = SOURCES["az_naip_2023"][0].rstrip("/") + "/exportImage"
+
+    mosaic_rule = json.dumps(
+
+        {"mosaicMethod": "esriMosaicNorthwest"}, separators=(",", ":")
+
+    )
+
+    requests = []
+
+    for batch_number, tile in windows:
+
+        window = tile["request_window"]
+
+        row, col = window["row_off"], window["col_off"]
+
+        width, height = window["width_px"], window["height_px"]
+
+        if (
+
+            row < 0
+
+            or col < 0
+
+            or not 1 <= width <= 2048
+
+            or not 1 <= height <= 1024
+
+            or col + width > plan.width
+
+            or row + height > plan.height
+
+            or tile["delivery_window"] != window
+
+        ):
+
+            raise NaipPlanError("Selected manifest window is inconsistent or out of grid.")
+
+
+
+        size = plan.pixel_size
+
+        expected_bounds = (
+
+            plan.west + col * size,
+
+            plan.north - (row + height) * size,
+
+            plan.west + (col + width) * size,
+
+            plan.north - row * size,
+
+        )
+
+        # plan_grid computes from integer offsets before multiplying. Allow
+
+        # floating-point roundoff, but never substitute a different bbox.
+
+        if any(
+
+            not math.isclose(actual, expected, rel_tol=0.0, abs_tol=size * 1e-6)
+
+            for actual, expected in zip(window["bounds_wsen"], expected_bounds, strict=True)
+
+        ):
+
+            raise NaipPlanError("Selected manifest bounds differ from the grid.")
+
+
+
+        requests.append({
+
+            "tile_id": tile["tile_id"],
+
+            "manifest_batch_number": batch_number,
+
+            "method": "GET",
+
+            "url": endpoint,
+
+            "query": {
+
+                "f": "image",
+
+                "bbox": ",".join(repr(float(v)) for v in window["bounds_wsen"]),
+
+                "bboxSR": "3857",
+
+                "imageSR": "3857",
+
+                "size": f"{width},{height}",
+
+                "format": "tiff",
+
+                "pixelType": "U8",
+
+                "interpolation": "RSP_BilinearInterpolation",
+
+                "mosaicRule": mosaic_rule,
+
+            },
+
+            "expected_uncompressed_pixel_bytes": tile["requested_pixel_bytes"],
+
+            "request_window": window,
+            "delivery_window": tile["delivery_window"],
+        })
+    return requests
+
 
 def preview_naip_tile_pair(
     geometry,
@@ -600,6 +756,11 @@ class NaipExportPlanRequest(BaseModel):
         default=False,
         description="Preview two adjacent tile requests; download and write nothing.",
     )
+    confirmation_id: str | None = Field(
+        default=None,
+        pattern=r"^naipbc_[0-9a-f]{32}\.json$",
+        description="Optional local boundary confirmation ID; not download approval.",
+    )
 
 
 def _read_metadata(url: str) -> dict:
@@ -675,16 +836,104 @@ def _service_grid(metadata: dict) -> tuple[CRS, float]:
         raise NaipPlanError("Service did not report square pixel spacing; use explicit mode.")
     return crs, float(x)
 
+def _build_usda_naip_request_groups(
+    plan: GridPlan, *, bands: int, bytes_per_sample: int, pixel_type: str
+) -> list[dict]:
+    manifest = build_naip_batch_manifest(
+        plan, bytes_per_pixel=bands * bytes_per_sample
+    )
+    endpoint = SOURCES["usda_naip_conus"][0].rstrip("/") + "/exportImage"
+    mosaic_rule = json.dumps(
+        {"mosaicMethod": "esriMosaicNorthwest"}, separators=(",", ":")
+    )
+    groups = []
+    segment = None
+    max_segment_bytes = 32 * 1024**2
+
+    for batch in manifest["batches"]:
+        for tile in batch["tiles"]:
+            window = tile["request_window"]
+            tile_bytes = tile["requested_pixel_bytes"]
+            if tile_bytes > max_segment_bytes:
+                raise NaipPlanError("A tile exceeds the segment byte ceiling.")
+
+            if (
+                segment is None
+                or segment["request_count"] == 4
+                or segment["requested_pixel_bytes"] + tile_bytes > max_segment_bytes
+            ):
+                segment = {
+                    "segment_number": len(groups) + 1,
+                    "request_count": 0,
+                    "requested_pixel_bytes": 0,
+                    "requests": [],
+                }
+                groups.append(segment)
+
+            width = window["width_px"]
+            height = window["height_px"]
+            segment["requests"].append({
+                "tile_id": tile["tile_id"],
+                "method": "GET",
+                "url": endpoint,
+                "query": {
+                    "f": "image",
+                    "bbox": ",".join(repr(float(v)) for v in window["bounds_wsen"]),
+                    "bboxSR": "5070",
+                    "imageSR": "5070",
+                    "size": f"{width},{height}",
+                    "format": "tiff",
+                    "pixelType": pixel_type,
+                    "interpolation": "RSP_BilinearInterpolation",
+                    "mosaicRule": mosaic_rule,
+                },
+                "expected_uncompressed_pixel_bytes": tile_bytes,
+                "request_window": window,
+                "delivery_window": tile["delivery_window"],
+            })
+            segment["request_count"] += 1
+            segment["requested_pixel_bytes"] += tile_bytes
+
+    return groups
 
 def build_naip_export_plan(
     outputs_root: Path,
     request: NaipExportPlanRequest,
+    *,
+    include_full_grid_draft: bool = False,
 ) -> dict:
     stage = "validate_inputs"
     try:
         if (request.pixel_size_m is not None) != (request.resolution_mode == "explicit"):
             raise NaipPlanError("Provide pixel_size_m in explicit mode only.")
         boundary, fingerprint = _load_boundary(outputs_root, request.boundary_filename)
+        boundary_confirmation = {"status": "not_supplied"}
+
+        if request.confirmation_id is not None:
+            # Local import: the confirmation module uses this module's boundary loader.
+            from naip_boundary_confirmation import require_confirmed_boundary
+
+            try:
+                confirmed_boundary_sha256 = require_confirmed_boundary(
+                    outputs_root,
+                    request.confirmation_id,
+                    request.boundary_filename,
+                    fingerprint,
+                )
+            except (OSError, ValueError):
+                boundary_confirmation = {
+                    "status": "not_matched",
+                    "message": (
+                        "The confirmation is unavailable, invalid, or does not match "
+                        "the saved boundary. This result is an unconfirmed preview."
+                    ),
+                }
+            else:
+                boundary_confirmation = {
+                    "status": "matched",
+                    "confirmation_id": request.confirmation_id,
+                }
+
         url, year_note = SOURCES[request.source_id]
 
         stage = "read_service_metadata"
@@ -741,12 +990,54 @@ def build_naip_export_plan(
                     pixel_type=pixel_type,
                 )
 
+        draft_fields = {}
+        if include_full_grid_draft:
+            if boundary_confirmation["status"] != "matched":
+                draft_fields["full_grid_draft_status"] = "confirmation_required"
+            elif (
+                request.source_id != "usda_naip_conus"
+                or request.resolution_mode != "explicit"
+            ):
+                draft_fields["full_grid_draft_status"] = "unsupported_source_or_grid"
+            else:
+                from naip_reviewed_plan import build_naip_plan_record
+
+                stage = "build_full_grid_draft"
+                record, digest = build_naip_plan_record(
+                    boundary_filename=request.boundary_filename,
+                    boundary_sha256=fingerprint,
+                    confirmed_boundary_sha256=confirmed_boundary_sha256,
+                    source_id=request.source_id,
+                    grid={
+                        "output_crs": crs.to_string(),
+                        "origin_west_north": [plan.west, plan.north],
+                        "pixel_size_map_m": plan.pixel_size,
+                        "width_px": plan.width,
+                        "height_px": plan.height,
+                        "band_count": bands,
+                        "pixel_type": pixel_type,
+                    },
+                    request_groups=_build_usda_naip_request_groups(
+                        plan,
+                        bands=bands,
+                        bytes_per_sample=bytes_per_sample,
+                        pixel_type=pixel_type,
+                    ),
+                )
+                draft_fields = {
+                    "full_grid_draft_status": record["status"],
+                    "full_grid_draft": record,
+                    "full_grid_draft_sha256": digest,
+                }
+
         return {
             "status": (
                 "requires_batched_export" if plan.requires_batched_export else "plan_only"
             ),
             "boundary_filename": request.boundary_filename,
             "boundary_sha256": fingerprint,
+            "boundary_confirmation": boundary_confirmation,
+            **draft_fields,
             "source_id": request.source_id,
             "source_service": url,
             "year_note": year_note,

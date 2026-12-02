@@ -63,7 +63,7 @@ def raster_fixture(root, real=False):
                                    "cover_type_class_sum": 8, "forest_land_class_sum": 8,
                                    "nodata_count": 1, "total_pixels": 9},
                "cover_type_stats": stats, "forest_land_stats": fl_stats,
-               "artifacts": {k: str(root / n) for k, n in names.items()}, "warnings": [],
+               "artifacts": {k: (root / n).as_posix() for k, n in names.items()}, "warnings": [],
                "universal_review_flags": []}
     book = [{"output_code": c, "output_label": LABELS[c],
              "candidate_forest_land": "true" if FLAGS[c] else "null",
@@ -151,11 +151,17 @@ def test_failed_polygon_run_rejected(tmp_path):
         pp.snapshot_raw_patches(tmp_path, tmp_path, RUN, 0)
     assert exc.value.code == "incomplete_polygons"
 
-
 def test_symlink_run_rejected(tmp_path):
-    target = tmp_path/"real"
+    target = tmp_path / "real"
     target.mkdir()
-    (tmp_path/RUN).symlink_to(target, target_is_directory=True)
+
+    try:
+        (tmp_path / RUN).symlink_to(target, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("Windows does not grant symlink creation privilege.")
+        raise
+
     with pytest.raises(rp.ExportError):
         pp.snapshot_raw_patches(tmp_path, tmp_path, RUN, 0)
 
@@ -272,7 +278,7 @@ def test_server_export_schema_accepts_raw_name_only():
     server = root/"server.py"
     if not server.is_file():
         server = root.parent/"server.py"
-    tree = ast.parse(server.read_text())
+    tree = ast.parse(server.read_text(encoding="utf-8"))
     cls = next(node for node in tree.body if isinstance(node, ast.ClassDef) and node.name == "ReviewPackageExportRequest")
     ns = dict(BaseModel=BaseModel, ConfigDict=ConfigDict, Field=Field, Literal=Literal)
     exec(compile(ast.Module(body=[cls], type_ignores=[]), str(server), "exec"), ns)

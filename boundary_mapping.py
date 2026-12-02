@@ -325,6 +325,19 @@ def resolve_acquisition_boundary(root: Path, acquisition_directory: str) -> Path
     _, doc = _load_collection_record(root, acquisition_directory)
     return _resolve_collection_boundary(root, doc)
 
+def _changed_geotiff_message(tif: Path) -> str:
+    found = [s for s in (".aux.xml", ".ovr") if Path(str(tif) + s).exists()]
+    message = (
+        "GeoTIFF changed since collection. This run cannot be used for mapping. "
+        "Do not open rasters in a run's extract folder in ArcGIS Pro; use a copy. "
+        "Collect again for the same approved boundary."
+    )
+    if found:
+        message += (
+            " Sidecar files (" + ", ".join(found) + ") were found next to the raster, "
+            "which suggests a GIS tool added pyramids or statistics."
+        )
+    return message
 
 def _load_collection(root: Path, acquisition_directory: str):
     directory, doc = _load_collection_record(root, acquisition_directory)
@@ -333,7 +346,7 @@ def _load_collection(root: Path, acquisition_directory: str):
     if (directory / "extract").resolve() not in tif.parents or not tif.is_file():
         raise MappingError("GeoTIFF path escapes or is missing.")
     if _digest(tif) != doc["extract"]["geotiff_sha256"]:
-        raise MappingError("GeoTIFF changed since collection.")
+        raise MappingError(_changed_geotiff_message(tif))
     boundary = _resolve_collection_boundary(root, doc)
     return directory, doc, tif, boundary
 

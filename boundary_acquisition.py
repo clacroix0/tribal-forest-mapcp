@@ -294,7 +294,7 @@ def submit_boundary_job(outputs_root: Path, request: SubmitRequest) -> Acquisiti
                                  errors=[f"Job exists but local manifest failed: {_redact(str(exc), email)}. Keep this job ID."])
     return AcquisitionResult(status="submitted_waiting_for_completion", stage="complete", job_submitted=True, job_id=job_id,
                              artifacts={"acquisition_directory": acquisition.name, "job_manifest": "job.json"},
-                             warnings=["Completion is not confirmed. Check status; do not resubmit."])
+                             warnings=[f"Completion is not confirmed. Check status with acquisition_directory={acquisition.name}; do not resubmit."])
 
 
 def record_recovered_job(outputs_root: Path, preparation_directory: str, job_id: str) -> AcquisitionResult:

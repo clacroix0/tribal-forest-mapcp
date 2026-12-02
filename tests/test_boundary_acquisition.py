@@ -112,6 +112,15 @@ def test_any_valid_email_domain_accepted(tmp_path, monkeypatch):
     Net(monkeypatch, ok_submit)
     assert ba.submit_boundary_job(tmp_path, submit_request(name, token, "person@tribe.example.org")).job_submitted is True
 
+def test_submit_result_names_acquisition_directory(tmp_path, monkeypatch):
+    name, _, _, token = make_prep(tmp_path)
+    Net(monkeypatch, ok_submit)
+    result = ba.submit_boundary_job(tmp_path, submit_request(name, token))
+    directory = result.artifacts["acquisition_directory"]
+    ba.StatusRequest(acquisition_directory=directory)
+    assert (tmp_path / directory / "job.json").is_file()
+    assert directory in result.warnings[0]
+
 
 def test_changed_boundary_blocks(tmp_path, monkeypatch):
     name, _, boundary, token = make_prep(tmp_path)

@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import csv
 import hashlib
@@ -20,7 +20,7 @@ from shapely import union_all
 from shapely.geometry import Polygon, shape, mapping, box
 
 ACRE_M2 = 4046.8564224
-MAX_PIXELS = 4_000_000
+MAX_PIXELS = 25_000_000
 MAX_PATCHES = 200_000
 MAX_RASTER_BYTES = 100_000_000
 MAX_METADATA_BYTES = 5_000_000
@@ -205,8 +205,39 @@ def _flags(label, doc) -> str:
     flags.update(APPROVED_LABEL_FLAGS.get(label, []))
     return "|".join(sorted(flags))
 
+_NO_EVT_NAMES = {"evt_name": "", "evt_group": "", "evt_lifeform": "", "evt_class": ""}
+
+def _evt_names(doc: dict) -> dict[int, dict]:
+    folder = Path(__file__).resolve().parent / "project_data" / "run_crosswalks"
+    match = None
+    for candidate in sorted(folder.glob("*.json")):
+        try:
+            cw = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if (isinstance(cw, dict) and cw.get("crosswalk_id") == doc["crosswalk_id"]
+                and cw.get("crosswalk_version") == doc["crosswalk_version"]):
+            if match is not None:
+                raise PatchValidationError("More than one saved crosswalk matches the methods file.")
+            match = cw
+    if match is None:
+        return {}
+    found: dict[int, dict[str, set]] = {}
+    for entry in match["entries"]:
+        attrs = entry.get("source_attributes") or {}
+        slot = found.setdefault(int(entry["output_code"]), {"n": set(), "g": set(), "l": set(), "c": set()})
+        for key, value in (("n", entry.get("official_source_name")), ("g", attrs.get("EVT_GP_N")),
+                           ("l", attrs.get("EVT_LF")), ("c", attrs.get("EVT_CLASS"))):
+            if value:
+                slot[key].add(str(value))
+    join = lambda values: "; ".join(sorted(values))
+    return {code: {"evt_name": join(v["n"]), "evt_group": join(v["g"]),
+                   "evt_lifeform": join(v["l"]), "evt_class": join(v["c"])}
+            for code, v in found.items()}
+
 def _build_frame(data, valid, transform, crs, book, doc):
     from rasterio.features import shapes
+    names = _evt_names(doc)
     records = []
     for geom, value in shapes(data, mask=valid, transform=transform, connectivity=4):
         if len(records) >= MAX_PATCHES:
@@ -222,7 +253,7 @@ def _build_frame(data, valid, transform, crs, book, doc):
             raise PatchValidationError("Raw patch area is not an integer number of cells.")
         attr = book[code]
         records.append({
-            "output_code": code, **attr,
+            "output_code": code, **attr, **names.get(code, _NO_EVT_NAMES),
             "cell_count": int(cells), "area_m2": float(polygon.area),
             "area_acres": float(polygon.area / ACRE_M2),
             "review_flags": _flags(attr["output_label"], doc),
@@ -343,6 +374,8 @@ def create_raw_cover_type_patches(outputs_root: Path, request: RawPatchRequest) 
         warnings = list(doc.get("warnings", []))
         if "unmapped_evt" in frame.output_label.tolist():
             warnings.append("Unmapped valid EVT category retained as polygons for review.")
+        if (frame.evt_name == "").any():
+            warnings.append("EVT names were not added for some or all patches: saved crosswalk not found or incomplete.")
         warnings.append("Review flags and class_source_evt_codes are class-level associations, not measured per-patch source evidence.")
         stage = "write_outputs"
         stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")

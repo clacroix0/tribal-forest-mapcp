@@ -1096,7 +1096,6 @@ NAIP_SAMPLE_PIXEL_HEIGHT = (
 MAX_NAIP_SAMPLE_BYTES = 50_000_000
 
 
-@mcp.tool()
 def download_naip_review_sample(
     boundary_filename: str,
     sample_strategy: Literal[
@@ -6892,7 +6891,7 @@ from cover_type_generalization import (
     create_generalized_cover_type_patches,
 )
 
-@mcp.tool()
+
 def generalize_candidate_cover_types(
     request: GeneralizationRequest,
 ) -> GeneralizationResult:

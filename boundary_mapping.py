@@ -470,19 +470,19 @@ def create_boundary_mapping(outputs_root: Path, request: CreateMappingRequest, p
         evt_names = {}
         for entry in cw.get("entries", []):
             attrs = entry.get("source_attributes") or {}
-            slot = evt_names.setdefault(int(entry["output_code"]), (set(), set()))
-            if entry.get("official_source_name"):
-                slot[0].add(str(entry["official_source_name"]))
-            if attrs.get("EVT_GP_N"):
-                slot[1].add(str(attrs["EVT_GP_N"]))
-        evt_names = {k: ("; ".join(sorted(v[0])), "; ".join(sorted(v[1]))) for k, v in evt_names.items()}
+            slot = evt_names.setdefault(int(entry["output_code"]), (set(), set(), set(), set()))
+            for i, value in enumerate((entry.get("official_source_name"), attrs.get("EVT_GP_N"),
+                                       attrs.get("EVT_LF"), attrs.get("EVT_CLASS"))):
+                if value:
+                    slot[i].add(str(value))
+        evt_names = {k: tuple("; ".join(sorted(s)) for s in v) for k, v in evt_names.items()}
         with parts["codebook_csv"].open("x", encoding="utf-8-sig", newline="") as stream:
             w = csv.writer(stream, lineterminator="\n")
-            w.writerow(["output_code", "output_label", "candidate_forest_land", "description", "source_evt_codes", "evt_name", "evt_group"])
+            w.writerow(["output_code", "output_label", "candidate_forest_land", "description", "source_evt_codes", "evt_name", "evt_group", "evt_lifeform", "evt_class"])
             for row in cw["output_code_table"]:
                 w.writerow([row["output_code"], row["output_label"], tri[row.get("candidate_forest_land")], row.get("description", ""),
                             ";".join(str(c) for c in sorted(source_codes.get(row["output_code"], []))),
-                            *evt_names.get(row["output_code"], ("", ""))])
+                            *evt_names.get(row["output_code"], ("", "", "", ""))])
         written.append(parts["codebook_csv"])
         with parts["cover_type_acreage_csv"].open("x", encoding="utf-8-sig", newline="") as stream:
             w = csv.writer(stream, lineterminator="\n")

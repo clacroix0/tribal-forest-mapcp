@@ -41,7 +41,7 @@ def crosswalk(**changes):
               {"evt_code": 7025, "output_code": 2, "output_label": "candidate_PJ", "candidate_forest_land": True},
               {"evt_code": 7146, "output_code": 5, "output_label": "candidate_G", "candidate_forest_land": False},
               {"evt_code": 7024, "output_code": 8, "output_label": "candidate_UNCERTAIN_PINE_OAK", "candidate_forest_land": None,
-               "official_source_name": "Test Pine-Oak Name", "source_attributes": {"EVT_GP_N": "Test Group"}}]}
+               "official_source_name": "Test Pine-Oak Name", "source_attributes": {"EVT_GP_N": "Test Group", "EVT_LF": "Tree", "EVT_CLASS": "Open tree canopy"}}]}
     cw.update(changes)
     return cw
 
@@ -439,9 +439,10 @@ def test_codebook_matches_stats_and_forest_status(project):
         assert row["output_label"] == s["output_label"]
         assert row["candidate_forest_land"] == {True: "true", False: "false", None: "null"}[s["candidate_forest_land"]]
     assert rows[8]["source_evt_codes"] == "7024" and rows[5]["candidate_forest_land"] == "false"
-    assert set(rows[1]) >= {"evt_name", "evt_group"}
+    assert set(rows[1]) >= {"evt_name", "evt_group", "evt_lifeform", "evt_class"}
     assert rows[8]["evt_name"] == "Test Pine-Oak Name" and rows[8]["evt_group"] == "Test Group"
-    assert rows[1]["evt_name"] == "" and rows[1]["evt_group"] == ""
+    assert rows[8]["evt_lifeform"] == "Tree" and rows[8]["evt_class"] == "Open tree canopy"
+    assert all(rows[1][k] == "" for k in ("evt_name", "evt_group", "evt_lifeform", "evt_class"))
 
 
 def test_acreage_csvs_keep_outside_and_nodata_separate(project):

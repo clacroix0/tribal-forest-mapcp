@@ -913,3 +913,43 @@ def test_simulated_combined_raster_polygon_budget_boundary(
     assert all(
         rp.sha256_file(tmp_path / n) == h for n, h in before.items()
     )
+
+def test_named_raw_run_found_by_exporter(tmp_path):
+    import pytest
+    pytest.importorskip("rasterio")
+
+    import cover_type_patches as patches
+    from review_package_polygons import POLYGON_NAMES, snapshot_raw_patches
+    from raw_run_paths import register_raw_run, resolve_raw_run
+
+    root = tmp_path.resolve()
+    raster_fixture(root, real=True)
+
+    result = patches.create_raw_cover_type_patches(
+        root,
+        patches.RawPatchRequest(
+            methods_filename=NAME,
+            project_name="Miccosukee",
+        ),
+    )
+    assert result.status == "complete_review_required", result.errors
+    assert result.raw_run_id.startswith("rawpatch_")
+    assert result.output_directory.startswith("Miccosukee_Raw_Polygons_")
+
+    run = root / result.output_directory
+    assert run.is_dir()
+    assert not (root / result.raw_run_id).exists()
+
+    stage = root / "export_stage"
+    stage.mkdir()
+    snapshot_raw_patches(root, stage, result.raw_run_id, used=0)
+
+    for name in pp.POLYGON_NAMES:
+        assert (stage / name).read_bytes() == (run / name).read_bytes()
+
+    other_id = result.raw_run_id[:-1] + (
+        "0" if result.raw_run_id[-1] != "0" else "1"
+    )
+    register_raw_run(root, other_id, run.name)
+    with pytest.raises(ValueError, match="QC does not match"):
+        resolve_raw_run(root, other_id)

@@ -18,6 +18,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from pyproj import CRS
 from shapely import union_all
 from shapely.geometry import Polygon, shape, mapping, box
+from raw_run_paths import create_raw_run_directory, register_raw_run
 
 ACRE_M2 = 4046.8564224
 MAX_PIXELS = 25_000_000
@@ -47,11 +48,27 @@ UNIVERSAL_FLAGS = ["overstory_understory_not_modeled", "disturbance_not_evaluate
 class RawPatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     methods_filename: str = Field(pattern=rf"^{METHODS_PATTERN}$")
+    project_name: str | None = Field(
+    default=None,
+    min_length=1,
+    max_length=60,
+    pattern=r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,59}$",
+    description=(
+        "Public project label for output naming, e.g. Miccosukee. "
+        "Not a path and does not change the project boundary."
+    ),
+)
 
 class RawPatchResult(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     status: Literal["complete_review_required", "failed"]
     stage: str
+    raw_run_id: str | None = None
+    output_directory: str | None = None
+    suggested_output_directory: str | None = None
+    review_gdb_status: Literal["not_attempted", "complete", "failed"] = "not_attempted"
+    review_geodatabase: str | None = None
+    review_gdb_errors: list[str] = Field(default_factory=list)
     candidate_polygons_produced: bool = False
     candidate_stands_produced: bool = False
     new_classification_performed: bool = False
@@ -379,9 +396,17 @@ def create_raw_cover_type_patches(outputs_root: Path, request: RawPatchRequest) 
             warnings.append("EVT names were not added for some or all patches: saved crosswalk not found or incomplete.")
         warnings.append("Review flags and class_source_evt_codes are class-level associations, not measured per-patch source evidence.")
         stage = "write_outputs"
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        run_dir = root / f"rawpatch_{prefix.removeprefix('cmap_')}_{stamp}_{uuid.uuid4().hex[:6]}"
-        run_dir.mkdir(exist_ok=False)
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime("%Y%m%dT%H%M%S")
+        raw_run_id = f"rawpatch_{prefix.removeprefix('cmap_')}_{stamp}_{uuid.uuid4().hex[:6]}"
+        project_label = "_".join(request.project_name.split()) if request.project_name else None
+        suggested_output_directory = (
+            f"{project_label}_Raw_Polygons_{now:%Y-%m-%d_%H%MZ}"
+            if project_label else None
+        )
+        run_dir = create_raw_run_directory(
+            root, raw_run_id, suggested_output_directory
+        )
         gpkg = run_dir / "raw_cover_type_patches.gpkg"
         summary_path = run_dir / "raw_patch_acreage.csv"
         qc_path = run_dir / "raw_patch_qc.json"
@@ -407,6 +432,10 @@ def create_raw_cover_type_patches(outputs_root: Path, request: RawPatchRequest) 
         report = {"document_type": "candidate_cover_type_raw_patch_qc", "status": "complete_review_required",
                   "created_at_utc": datetime.now(timezone.utc).isoformat(), "runtime_seconds": time.perf_counter()-started,
                   "candidate_polygons_produced": True, "candidate_stands_produced": False,
+                  "raw_run_id": raw_run_id,
+                  "project_name": request.project_name,
+                  "output_directory": run_dir.name,
+                  "suggested_output_directory": suggested_output_directory,
                   "new_classification_performed": False, "connectivity": 4, "smoothing": False,
                   "small_patch_removal": False, "minimum_mapping_unit_applied": False,
                   "patch_count": len(frame), "arcgis_pro_review_performed": False,
@@ -431,10 +460,22 @@ def create_raw_cover_type_patches(outputs_root: Path, request: RawPatchRequest) 
             "Do not treat patches as stands. No smoothing, removal or 1-hectare generalization occurred.\n"
             "NoData is excluded from candidate polygons and separately accounted for in raw_patch_qc.json.\n"
             "Record your ArcGIS Pro review separately; this script does not perform it.\n", encoding="utf-8")
+        
         with qc_path.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2, allow_nan=False)
-        return RawPatchResult(status="complete_review_required", stage="complete", candidate_polygons_produced=True,
-                              patch_count=len(frame), warnings=warnings, artifacts=artifacts, qc=qc)
+        register_raw_run(root, raw_run_id, run_dir.name)
+        return RawPatchResult(
+            status="complete_review_required",
+            stage="complete",
+            candidate_polygons_produced=True,
+            raw_run_id=raw_run_id,
+            output_directory=run_dir.name,
+            suggested_output_directory=suggested_output_directory,
+            patch_count=len(frame),
+            warnings=warnings,
+            artifacts=artifacts,
+            qc=qc,
+        )
     except Exception as exc:
         errors = [f"{type(exc).__name__}: {exc}"]
         artifacts = {}

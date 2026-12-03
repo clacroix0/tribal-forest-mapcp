@@ -6860,6 +6860,7 @@ from cover_type_patches import (
     RawPatchResult,
     create_raw_cover_type_patches,
 )
+from review_gdb import build_review_gdb
 
 @mcp.tool()
 def create_candidate_cover_type_patches(request: RawPatchRequest) -> RawPatchResult:
@@ -6873,6 +6874,11 @@ def create_candidate_cover_type_patches(request: RawPatchRequest) -> RawPatchRes
     attributes, a class-acreage CSV, QC/provenance JSON, and opening instructions
     in a new isolated outputs subfolder. Preserves the input raster unchanged.
 
+    After raw polygon QC succeeds, attempts to create a local editable ArcGIS
+    FileGDB in the same run folder. Obtain approval for both outputs before
+    invoking. If the FileGDB build fails, the completed raw outputs are kept
+    and the FileGDB failure is reported separately.
+    
     No smoothing, small-patch removal, classification, or stand delineation.
     Valid uncertain categories remain polygons; NoData remains holes/gaps,
     separately counted in QC. Class-level flags are conservative associations,
@@ -6883,7 +6889,31 @@ def create_candidate_cover_type_patches(request: RawPatchRequest) -> RawPatchRes
     incomplete written run receives a failure marker and must not be accepted.
     Professional forestry and ArcGIS Pro review are required.
     """
-    return create_raw_cover_type_patches(OUTPUT_FOLDER, request)
+    result = create_raw_cover_type_patches(OUTPUT_FOLDER, request)
+    if result.status != "complete_review_required":
+        return result
+
+    try:
+        gdb = build_review_gdb(OUTPUT_FOLDER, result.raw_run_id)
+        if not gdb["geodatabase_produced"]:
+            result.review_gdb_status = "failed"
+            result.review_gdb_errors = gdb["errors"]
+        elif gdb["polygon_count"] != result.patch_count:
+            result.review_gdb_status = "failed"
+            result.review_gdb_errors = [
+                "FileGDB polygon count differs from the raw GeoPackage. "
+                "Do not use the generated FileGDB."
+            ]
+        else:
+            result.review_gdb_status = "complete"
+            result.review_geodatabase = (
+                f"{result.output_directory}/{gdb['geodatabase']}"
+            )
+    except (OSError, ValueError, IndexError) as exc:
+        result.review_gdb_status = "failed"
+        result.review_gdb_errors = [f"FileGDB build failed: {exc}"]
+
+    return result
 
 from cover_type_generalization import (
     GeneralizationRequest,

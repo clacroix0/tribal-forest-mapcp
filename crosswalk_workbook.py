@@ -15,6 +15,7 @@ import re
 import sys
 import zipfile
 from pathlib import Path
+from datetime import datetime, timezone
 from xml.sax.saxutils import escape
 import xml.etree.ElementTree as ET
 
@@ -422,7 +423,13 @@ def cmd_make(args):
                      "evt_class": r.get("EVT_CLASS", "") or "",
                      "approx_acres": acres[code]})
     out_dir.mkdir(exist_ok=True)
-    path = write_workbook(out_dir / f"{acq}_decisions.xlsx", rows,
+    if args.project_name:
+        _require(re.fullmatch(r"[A-Za-z0-9_-]{1,40}", args.project_name),
+                 "--project-name may use only letters, numbers, underscore, and hyphen (40 max).")
+        stem = f"{args.project_name}_Crosswalk_Decisions_{datetime.now(timezone.utc):%Y-%m-%d}"
+    else:
+        stem = f"{acq}_decisions"
+    path = write_workbook(out_dir / f"{stem}.xlsx", rows,
                           {"acquisition_directory": acq, "source_configuration_sha256": sha})
     missing = [r["source_evt_code"] for r in rows if not r["official_name"]]
     print(f"Wrote {path} ({len(rows)} EVT codes).")
@@ -477,7 +484,7 @@ def main(argv=None):
     p.add_argument("--project-data", default="project_data")
     p.add_argument("--out-dir", default="crosswalk_work")
     sub = p.add_subparsers(dest="cmd", required=True)
-    m = sub.add_parser("make"); m.add_argument("acquisition"); m.set_defaults(fn=cmd_make)
+    m = sub.add_parser("make"); m.add_argument("acquisition"); m.add_argument("--project-name"); m.set_defaults(fn=cmd_make)
     b = sub.add_parser("build"); b.add_argument("workbook"); b.set_defaults(fn=cmd_build)
     s = sub.add_parser("shas"); s.add_argument("request")
     s.add_argument("--id", required=True); s.add_argument("--version", required=True); s.set_defaults(fn=cmd_shas)

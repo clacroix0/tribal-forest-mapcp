@@ -89,6 +89,15 @@ def test_codebook_reads_bom_and_null(tmp_path):
     assert p._codebook(f)[7]["forest_land_status"]=="unknown"
 
 
+def test_codebook_cover_type_name_optional(tmp_path):
+    f=tmp_path/"codes.csv"
+    f.write_text("output_code,output_label,candidate_forest_land,description,source_evt_codes,cover_type_name\n4,candidate_CFG_4,true,Hardwood: Selected,7054, Hardwood \n")
+    assert p._codebook(f)[4]["cover_type_name"]=="Hardwood"
+    g=tmp_path/"old.csv"
+    g.write_text("output_code,output_label,candidate_forest_land,description,source_evt_codes\n4,candidate_CFG_4,true,x,7054\n")
+    assert p._codebook(g)[4]["cover_type_name"]==""
+
+
 def test_path_security(tmp_path):
     with pytest.raises(p.PatchValidationError):
         p._input_file(tmp_path,"../x.json",100)

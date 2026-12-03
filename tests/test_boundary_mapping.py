@@ -439,7 +439,7 @@ def test_codebook_matches_stats_and_forest_status(project):
         assert row["output_label"] == s["output_label"]
         assert row["candidate_forest_land"] == {True: "true", False: "false", None: "null"}[s["candidate_forest_land"]]
     assert rows[8]["source_evt_codes"] == "7024" and rows[5]["candidate_forest_land"] == "false"
-    assert set(rows[1]) >= {"evt_name", "evt_group", "evt_lifeform", "evt_class"}
+    assert set(rows[1]) >= {"evt_name", "evt_group", "evt_lifeform", "evt_class", "cover_type_name"}
     assert rows[8]["evt_name"] == "Test Pine-Oak Name" and rows[8]["evt_group"] == "Test Group"
     assert rows[8]["evt_lifeform"] == "Tree" and rows[8]["evt_class"] == "Open tree canopy"
     assert all(rows[1][k] == "" for k in ("evt_name", "evt_group", "evt_lifeform", "evt_class"))

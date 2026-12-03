@@ -113,6 +113,7 @@ def _codebook(path: Path) -> dict[int, dict]:
                 "candidate_name": row["description"],
                 "forest_land_status": _forest_status(row["candidate_forest_land"]),
                 "class_source_evt_codes": row["source_evt_codes"].strip(),
+                "cover_type_name": (row.get("cover_type_name") or "").strip(),
             }
     if not result:
         raise PatchValidationError("Codebook is empty.")

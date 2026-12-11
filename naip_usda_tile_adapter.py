@@ -94,5 +94,5 @@ def prepare_usda_naip_tile(
                 f"{tile_id}: USDA tile is all zero in bands 1–3 "
                 "over valid delivery pixels."
             )
-    
+
     return tile

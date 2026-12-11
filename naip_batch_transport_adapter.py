@@ -227,7 +227,7 @@ def _run_arizona_full_job_transport(
     crs = CRS.from_epsg(3857)
     if CRS.from_user_input(grid["output_crs"]) != crs:
         raise NaipProbeError("Expected the reviewed Arizona EPSG:3857 grid.")
-    
+
     base = _grid_transform(grid)
     projected_boundary = boundary.to_crs(crs).iloc[0]
 

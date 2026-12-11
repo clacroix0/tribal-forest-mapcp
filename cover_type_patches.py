@@ -460,7 +460,7 @@ def create_raw_cover_type_patches(outputs_root: Path, request: RawPatchRequest) 
             "Do not treat patches as stands. No smoothing, removal or 1-hectare generalization occurred.\n"
             "NoData is excluded from candidate polygons and separately accounted for in raw_patch_qc.json.\n"
             "Record your ArcGIS Pro review separately; this script does not perform it.\n", encoding="utf-8")
-        
+
         with qc_path.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2, allow_nan=False)
         register_raw_run(root, raw_run_id, run_dir.name)

@@ -6900,7 +6900,7 @@ def create_candidate_cover_type_patches(request: RawPatchRequest) -> RawPatchRes
     FileGDB in the same run folder. Obtain approval for both outputs before
     invoking. If the FileGDB build fails, the completed raw outputs are kept
     and the FileGDB failure is reported separately.
-    
+
     No smoothing, small-patch removal, classification, or stand delineation.
     Valid uncertain categories remain polygons; NoData remains holes/gaps,
     separately counted in QC. Class-level flags are conservative associations,

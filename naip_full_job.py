@@ -188,7 +188,7 @@ def _write_arizona_naip_segments(
             raise NaipProbeError("Segment exceeds its reviewed pixel byte limit.")
 
         specs.append(spec)
-    
+
     # Lock beside the job so a fresh job can be locked before it is created.
     lock = parent / f".{destination.name}.writer.lock"
     try:

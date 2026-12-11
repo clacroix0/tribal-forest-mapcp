@@ -25,6 +25,141 @@ Use Windows PowerShell and approved software and package sources. Run commands o
 #### 1\. Open your checkout
 
 If you already have a checkout, open PowerShell in that folder. Otherwise, if downloading the repository is approved, run:
+Start here if you want to verify that MapCP starts on your computer. The
+`check_mcp_stdio.py` script launches `server.py`, connects over standard input
+and output (stdio), lists the registered tools, and exits without invoking any
+of them. You do not need ArcGIS Pro, Node.js, Code Engine, an Orchestrate
+account, or forestry data for this check.
+
+### Windows quickstart: start from scratch
+
+Use Windows PowerShell. Copy the commands, not the `PS C:\Users\...>` prompt.
+Use only software and package sources approved for your workstation. If a
+step fails, stop there and keep the exact error.
+
+#### 1. Check Git and get a local copy
+
+```powershell
+git --version
+```
+
+If PowerShell does not recognize `git`, install Git for Windows through your
+approved software portal or contact IT. Close and reopen PowerShell after
+installation, then repeat `git --version`.
+
+Run these commands one at a time. `git clone` downloads the repository into
+a `tribal-forest-mapcp` folder under your Windows user folder. If you already
+have a local checkout, skip cloning and open that folder instead.
+
+```powershell
+Set-Location $HOME
+git clone [https://github.com/clacroix0/tribal-forest-mapcp.git](https://github.com/clacroix0/tribal-forest-mapcp.git)
+Set-Location "$HOME\tribal-forest-mapcp"
+git status --short --branch
+git rev-parse --short HEAD
+Get-Item .\requirements.txt, .\server.py, .\check_mcp_stdio.py
+```
+
+Confirm that Git prints a commit ID and PowerShell lists all three files.
+Keep the commit ID with your test result.
+
+#### 2. Locate Python and create a project environment
+
+Use an approved Python installation. The earlier Linux check used Python
+3.12.15; the Windows check documented below used Python 3.14.3.
+
+Start by checking whether `python` is available:
+
+```powershell
+python --version
+```
+
+If it reports the approved interpreter you want to use, set:
+
+```powershell
+$python = "python"
+```
+
+If the `python` command isn't available but you know where Python is
+installed, use the full path to `python.exe` instead. Replace the example
+path with your own. PowerShell's `&` runs the executable even if the path
+contains spaces.
+
+```powershell
+$python = "C:\path\to\your\python.exe"
+```
+
+If you cannot locate an approved interpreter, stop and check with IT.
+Once `$python` is set, verify it and check whether the environment already
+exists:
+
+```powershell
+& $python --version
+& $python -m venv --help
+Test-Path -LiteralPath .\.venv-mapcp
+```
+
+If Python prints its version, `venv` prints its help, and `Test-Path` returns
+`False`, create and verify the environment:
+
+```powershell
+& $python -m venv .venv-mapcp
+.\.venv-mapcp\Scripts\python.exe --version
+.\.venv-mapcp\Scripts\python.exe -m pip --version
+```
+
+If `Test-Path` returns `True`, do not recreate the folder. Use it only if
+you can verify it is the intended MapCP environment created on this
+computer. The `pip --version` output should show a path inside
+`.venv-mapcp`. You do not need to activate the environment or change
+PowerShell's execution policy. Do not copy a virtual environment from
+another machine.
+
+#### 3. Check and install dependencies
+
+If downloads are approved, run the dry run first. It may download package
+files from your configured package source, but it does not install them.
+`--only-binary=:all:` limits pip to prebuilt packages.
+
+```powershell
+.\.venv-mapcp\Scripts\python.exe -m pip install --dry-run --only-binary=:all: -r .\requirements.txt
+```
+
+On a fresh environment, look for `Would install ...` with no error. Then,
+if package installation is approved, install into the project environment:
+
+```powershell
+.\.venv-mapcp\Scripts\python.exe -m pip install --only-binary=:all: -r .\requirements.txt
+```
+
+If pip reports a missing compatible package, a network error, or a
+certificate error, stop and keep the error. Do not bypass certificate
+checks or fall back to building GIS packages from source as a workaround.
+`requirements.txt` lists minimum versions, not a lockfile, so resolved
+versions can differ between machines or dates.
+
+#### 4. Run the startup check
+
+```powershell
+.\.venv-mapcp\Scripts\python.exe .\check_mcp_stdio.py
+```
+
+The November 24, 2026 Windows check on `main` at `59d6e29` with Python
+3.14.3 ended with:
+
+```text
+STDIO DISCOVERY COMPLETE: 26 tools; no tools invoked.
+```
+
+The tool count can change with the checkout. Record your commit, Python
+version, and final discovery line. This verifies local startup and tool
+discovery only. It does not run mapping, submit a LANDFIRE job, validate
+GIS outputs, or test the hosted Orchestrate agent.
+
+### Linux quickstart
+
+From the root of a cloned checkout, use Bash and an approved Python 3.12
+interpreter. The `&&` chain stops at the first failure.
 
 Set-Location $HOME
 git clone https://github.com/clacroix0/tribal-forest-mapcp.git
@@ -40,6 +175,9 @@ git rev-parse --short HEAD
 #### 2\. Set up the Python environment
 
 Run `python --version` and confirm it is the approved interpreter you intend to use. If `python` is not on PATH, use the full path to the approved `python.exe` instead. If `.venv-mapcp` does not already exist, create it:
+If `.venv-mapcp` already exists, do not recreate it. Verify it is the
+intended Linux MapCP environment and that its dependencies are installed.
+Then run the discovery check using its Python executable:
 
 ```powershell
 python -m venv .venv-mapcp
@@ -60,6 +198,9 @@ If a compatible package is unavailable or you get a network or certificate error
 ```
 
 Look for `STDIO DISCOVERY COMPLETE` and `no tools invoked`. The tool count can change with the checkout. This checks local startup and tool discovery, not forestry data access, mapping, or delivery. Stop here if you only need a startup check.
+Use the explicit virtual-environment interpreter on either platform.
+Running bare `python server.py` can select a Python installation that does
+not have the MapCP dependencies. Keep virtual environments out of Git.
 
 #### 4\. Open MCP Inspector (optional)
 

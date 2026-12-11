@@ -148,6 +148,8 @@ def _recently_written(run_dir, seconds=120.0, now=time.time):
     )
     return now() - newest < seconds
 
+class NaipTileStageError(RuntimeError):
+    pass
 
 def resume_verified_segments(run_dir, *, draft, draft_sha256, prepare_request):
     """Resume in an existing run folder: reuse verified tiles, fetch only the rest."""
@@ -183,10 +185,18 @@ def resume_verified_segments(run_dir, *, draft, draft_sha256, prepare_request):
             except NaipProbeError:
                 failed_tile = tile_id
                 raise
-            except Exception:
+
+            except NaipTileStageError as error:
                 failed_tile = tile_id
                 raise RuntimeError(
-                    f"Segment {number}: tile {tile_id} failed preparation or imagery QC."
+                    f"Segment {number}: tile {tile_id}: {error}"
+                ) from None
+
+            except Exception as error:
+                failed_tile = tile_id
+                raise RuntimeError(
+                    f"Segment {number}: tile {tile_id} failed: "
+                    f"{type(error).__name__}."
                 ) from None
 
         outcome = run_local_naip_tiles(
@@ -243,14 +253,30 @@ def resume_full_run(outputs_root, plan_id, sha256, *, fetch_body=fetch_one_tile_
         paced = make_paced_fetch(fetch_body)
 
         def prepare_request(request):
-            return prepare_usda_naip_tile(
-                request,
-                grid=draft["grid"],
-                projected_boundary=projected,
-                body=paced(request),
-                max_body_bytes=ONE_TILE_MAX_BODY_BYTES,
-                reject_blank_visible=True,
-            )
+            try:
+                body = paced(request)
+            except NaipProbeError:
+                raise
+            except Exception as error:
+                raise NaipTileStageError(
+                    f"USDA tile fetch failed ({type(error).__name__})."
+                ) from None
+
+            try:
+                return prepare_usda_naip_tile(
+                    request,
+                    grid=draft["grid"],
+                    projected_boundary=projected,
+                    body=body,
+                    max_body_bytes=ONE_TILE_MAX_BODY_BYTES,
+                    reject_blank_visible=True,
+                )
+            except NaipProbeError:
+                raise
+            except Exception as error:
+                raise NaipTileStageError(
+                    f"Tile preparation or imagery QC failed ({type(error).__name__})."
+                ) from None
 
         def job():
             resume_verified_segments(

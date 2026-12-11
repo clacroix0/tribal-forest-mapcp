@@ -745,12 +745,29 @@ class NaipExportPlanRequest(BaseModel):
         pattern=r"^[a-z0-9_]+_\d{8}T\d{12}Z\.geojson$",
         description="Exact generated GeoJSON filename in outputs, not a path.",
     )
-    source_id: Literal["usda_naip_conus", "az_naip_2023"]
-    resolution_mode: Literal["service_spacing", "explicit"]
+    source_id: Literal["usda_naip_conus"] = Field(
+        default="usda_naip_conus",
+        description="USDA CONUS NAIP is the only source for new plans. Omit to use it.",
+    )
+    resolution_mode: Literal["service_spacing", "explicit"] = Field(
+        description=(
+            "Choose explicit to set Pixel Size M for the output grid. "
+            "Choose service_spacing to use the service-reported grid spacing "
+            "where supported, and leave Pixel Size M blank."
+        ),
+    )
     pixel_size_m: float | None = Field(
         default=None,
         gt=0,
-        description="Required in explicit mode only; spacing in EPSG:5070 map meters.",
+        description=(
+            "Required only in explicit mode. Pixel size is the width and "
+            "height of one square in the output image. Start with 0.6 "
+            "(60 cm per side) for general imagery review. Use 0.3 when 30 cm "
+            "source imagery is available and the service can deliver it. "
+            "Use 1 or larger for an overview with less fine detail: larger "
+            "pixels generally mean fewer tiles and a faster export. "
+            "Smaller pixels cannot add detail missing from the source."
+        ),
     )
     preview_tile_pair: bool = Field(
         default=False,
@@ -762,6 +779,15 @@ class NaipExportPlanRequest(BaseModel):
         description="Optional local boundary confirmation ID; not download approval.",
     )
 
+class NaipSavePlanRequest(NaipExportPlanRequest):
+    confirmation_id: str = Field(
+        pattern=r"^naipbc_[0-9a-f]{32}\.json$",
+        description=(
+            "Required. Enter the confirmation_id recorded for this exact boundary "
+            "by naip_boundary_confirmation.py, including .json. "
+            "This confirms boundary selection only; it does not approve a download."
+        ),
+    )
 
 def _read_metadata(url: str) -> dict:
     body = bytearray()

@@ -22,6 +22,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from shapely.geometry import box
 from shapely.validation import explain_validity
 from boundary_mapping import resolve_acquisition_boundary
+from naip_mosaic_review import verify_mosaic_tiles
+from hashlib import sha256
+from io import BytesIO
+
 
 
 mcp = MCPServer("Tribal Forest MapCP")
@@ -217,7 +221,7 @@ def _read_census_response(params: dict) -> dict:
     raise ToolError("Census boundary request did not complete.")
 
 
-@mcp.tool()
+@mcp.tool(title="1.0 Find BIA Boundary Candidates")
 def find_bia_land_area_candidates(search_name: str) -> dict:
     """
     Search BIA National Land Area Representation records by name.
@@ -306,7 +310,7 @@ def find_bia_land_area_candidates(search_name: str) -> dict:
     }
 
 
-@mcp.tool()
+@mcp.tool(title="1.1 Download Selected BIA Boundary")
 def download_bia_land_area(object_id: int) -> dict:
     """
     Download one specifically selected BIA National Land Area Representation.
@@ -553,7 +557,7 @@ def find_census_reservation_reference(boundary_name: str) -> dict:
         "provenance": manifest,
         "review_flags": limitations,
     }
-@mcp.tool()
+@mcp.tool(title="1.2 Inspect Saved Boundary")
 def inspect_mapping_inputs(boundary_filename: str) -> dict:
     """
     Inspect a downloaded MapCP boundary and export a boundary-only GeoPackage.
@@ -579,11 +583,21 @@ def inspect_mapping_inputs(boundary_filename: str) -> dict:
     if not boundary_path.is_file():
         raise ToolError("That boundary file was not found in outputs.")
 
-    if boundary_path.stat().st_size > MAX_RESPONSE_BYTES:
+    try:
+        with boundary_path.open("rb") as stream:
+            boundary_bytes = stream.read(MAX_RESPONSE_BYTES + 1)
+    except OSError as error:
+        return {
+            "status": "failed",
+            "stage": "read_boundary",
+            "error": str(error),
+        }
+
+    if len(boundary_bytes) > MAX_RESPONSE_BYTES:
         raise ToolError("Boundary exceeds this test's 5 MB size limit.")
 
     try:
-        boundary = gpd.read_file(boundary_path)
+        boundary = gpd.read_file(BytesIO(boundary_bytes))
     except Exception as error:
         return {
             "status": "failed",
@@ -658,6 +672,8 @@ def inspect_mapping_inputs(boundary_filename: str) -> dict:
     report = {
         "status": "boundary_checks_passed_review_required",
         "input_boundary": str(boundary_path),
+        "boundary_filename": boundary_filename,
+        "boundary_sha256": sha256(boundary_bytes).hexdigest(),
         "source_manifest": (
             str(source_manifest) if source_manifest.is_file() else None
         ),
@@ -699,6 +715,34 @@ def inspect_mapping_inputs(boundary_filename: str) -> dict:
         }
 
     return report
+
+def confirm_naip_boundary(
+    boundary_filename: str,
+    boundary_sha256: str,
+    operator_confirmed: bool = False,
+) -> dict:
+    """Record the boundary selection for manual use in MCP Inspector.
+
+    Review the extent and acreage from 1.2 first. Copy its exact
+    boundary_filename and boundary_sha256, then check operator_confirmed.
+    This writes one local record. It does not save a plan or approve a download.
+    """
+    if not operator_confirmed:
+        raise ToolError(
+            "Review the boundary from 1.2 and check Operator Confirmed before running."
+        )
+
+    if not re.fullmatch(r"[0-9a-f]{64}", boundary_sha256):
+        raise ToolError("Paste the full boundary_sha256 returned by 1.2.")
+
+    from naip_boundary_confirmation import confirm_boundary
+
+    try:
+        return confirm_boundary(OUTPUT_FOLDER, boundary_filename, boundary_sha256)
+    except ValueError as error:
+        raise ToolError(str(error)) from None
+    except OSError:
+        raise ToolError("Could not read the boundary or write its confirmation record.") from None
 
 NAIP_IMAGE_SERVICE = (
     "https://apps.geo.fpac.usda.gov/geo-imagery/rest/services/"
@@ -809,49 +853,27 @@ def _estimate_naip_boundary_tiles(boundary, service_info: dict) -> dict:
         "estimated_uncompressed_pixel_bytes": tile_count * side * side * bands,
     }
 
-@mcp.tool()
-def inspect_naip_coverage(
-    boundary_filename: str | None = None,
-    acquisition_directory: str | None = None,
-) -> dict:
-    """Inspect USDA NAIP metadata and catalog overlap; download no imagery.
+@mcp.tool(name="inspectNaipAvailability", title="2.0 Inspect NAIP Availability")
+def inspect_naip_coverage(boundary_filename: str) -> dict:
+    """Check USDA NAIP catalog overlap for a saved boundary.
 
-    Supply exactly one input. A generated boundary filename runs the existing
-    catalog inspection. A completed boundary acquisition ID verifies the
-    recorded boundary and also estimates a tiled imagery export.
-
-    Writes a local JSON report. Catalog overlap and tile estimates do not
-    establish complete imagery coverage, geographic approval, or permission
-    to download imagery.
+    Enter the exact Boundary Filename returned by 1.2 Inspect Saved Boundary,
+    not a path. This checks catalog metadata and writes a local JSON report.
+    It does not download imagery. Catalog overlap does not establish complete
+    imagery coverage or authorize a download.
     """
-    if (boundary_filename is None) == (acquisition_directory is None):
+    folder = OUTPUT_FOLDER.resolve()
+
+    if not re.fullmatch(r"[a-z0-9_]+_\d{8}T\d{12}Z\.geojson", boundary_filename):
         raise ToolError(
-            "Supply exactly one of boundary_filename or acquisition_directory."
+            "Use the generated boundary GeoJSON filename only, not a full path."
         )
 
-    folder = OUTPUT_FOLDER.resolve()
-    if acquisition_directory is not None:
-        if not re.fullmatch(r"bacq_[A-Za-z0-9_-]{1,115}", acquisition_directory):
-            raise ToolError("Use the exact acquisition-directory ID, not a path.")
-        try:
-            boundary_path = resolve_acquisition_boundary(folder, acquisition_directory)
-        except (OSError, ValueError, KeyError, TypeError) as error:
-            return {
-                "status": "failed",
-                "stage": "resolve_acquisition_boundary",
-                "error": str(error),
-                "imagery_downloaded": False,
-            }
-    else:
-        if not re.fullmatch(r"[a-z0-9_]+_\d{8}T\d{12}Z\.geojson", boundary_filename):
-            raise ToolError(
-                "Use the generated boundary GeoJSON filename only, not a full path."
-            )
-        boundary_path = (folder / boundary_filename).resolve()
-        if boundary_path.parent != folder:
-            raise ToolError("Boundary must remain inside the outputs folder.")
-        if not boundary_path.is_file():
-            raise ToolError("Boundary GeoJSON was not found in outputs.")
+    boundary_path = (folder / boundary_filename).resolve()
+    if boundary_path.parent != folder:
+        raise ToolError("Boundary must remain inside the outputs folder.")
+    if not boundary_path.is_file():
+        raise ToolError("Boundary GeoJSON was not found in outputs.")
 
     try:
         boundary = gpd.read_file(boundary_path)
@@ -948,8 +970,6 @@ def inspect_naip_coverage(
         }
 
     tile_estimate = None
-    if acquisition_directory is not None:
-        tile_estimate = _estimate_naip_boundary_tiles(boundary, service_info)
 
     catalog_items = identify_result.get("catalogItems") or {}
     catalog_features = catalog_items.get("features") or []
@@ -1036,6 +1056,15 @@ def inspect_naip_coverage(
             if candidate_items
             else "no_catalog_items_returned_review_required"
         ),
+            "source_resolution": {
+            "status": "unknown",
+            "ground_sample_distance_m": None,
+            "reason": (
+                "This inspection has no documented delivered pixel size for "
+                "the individual source imagery tiles. Service-reported pixel "
+                "spacing and planned export pixel size are not substitutes."
+            ),
+        },
         "boundary_input": str(boundary_path),
         "boundary_source_manifest": (
             str(source_manifest) if source_manifest.is_file() else None
@@ -1065,16 +1094,6 @@ def inspect_naip_coverage(
             "It does not establish ownership, trust status, jurisdiction, legal access, or forestry management authority.",
         ],
     }
-
-    if acquisition_directory is not None:
-        report["acquisition_directory"] = acquisition_directory
-        report["tile_estimate"] = tile_estimate
-        report["review_flags"].append(
-            "Tile planning uses the recorded acquisition polygon. This is not "
-            "download approval or proof of imagery coverage. Estimated bytes "
-            "assume 8-bit bands and count whole rectangles, not compressed "
-            "transfer size or disk requirements."
-        )
 
     report_path.write_text(
         json.dumps(report, indent=2),
@@ -3635,7 +3654,7 @@ def submit_landfire_v2_sample_job(
             "review_flags": job_manifest["review_flags"],
         }
 
-@mcp.tool()
+@mcp.tool(name="recoverLandfireJobRecord", title="Mapping Recovery: Recover LANDFIRE Job Record")
 def recover_landfire_v2_job_manifest(
     prepared_request_filename: str,
     job_id: str,
@@ -6054,7 +6073,7 @@ def _build_failure_markdown(report: dict, job_id: str) -> str:
     return "\n".join(lines)
 
 
-@mcp.tool()
+@mcp.tool(name="inspectLandfireMappingInputs", title="Mapping Diagnostic: Inspect LANDFIRE Inputs")
 def inspect_landfire_v2_cover_type_inputs(
     collection_manifest_filename: str,
 ) -> dict:
@@ -6508,7 +6527,10 @@ def _apply_evt_crosswalk(
     return report
 
 
-@mcp.tool()
+@mcp.tool(
+    name="mapFromLandfireCollection",
+    title="Alternate: Create Maps from an Existing LFPS v2 Collection",
+)
 def map_candidate_cover_types(
     collection_manifest_filename: str,
     crosswalk_filename: str | None = None,
@@ -6862,7 +6884,7 @@ from cover_type_patches import (
 )
 from review_gdb import build_review_gdb
 
-@mcp.tool()
+@mcp.tool(name="createRawCoverTypePolygons", title="3.6 Create Raw Cover-Type Polygons")
 def create_candidate_cover_type_patches(request: RawPatchRequest) -> RawPatchResult:
     """Create preliminary raw cover-type patch polygons from a completed Slice 3 map.
 
@@ -6955,30 +6977,30 @@ from boundary_mapping_preflight import (
     prepare_boundary_mapping_request,
 )
 
-@mcp.tool()
+@mcp.tool(name="prepareFullBoundaryMapping", title="3.0 Prepare Full-Boundary LANDFRIE Mapping")
 def prepare_full_boundary_mapping_request(
     request: BoundaryPreparationRequest,
 ) -> BoundaryPreparationResult:
-    """Preflight a selected public boundary and prepare a full-area request.
+    """Prepare a confirmed project boundary for a LANDFIRE data request.
 
-    Use after selecting/reviewing a public boundary and deciding to expand
-    beyond the pilot sample. Accept only a GeoJSON filename directly inside
-    outputs, not arbitrary paths or URLs. The boundary is not hardcoded to
-    Mescalero. Version 1 supports lower-48 geometry and the LF2025 CONUS
-    EVT/EVC/EVH profile with EPSG:5070 output; other regions/profiles fail.
+    Use after confirming the exact area to map. Enter the filename of a
+    GeoJSON saved directly in outputs, not a path or URL. This tool
+    supports lower-48 boundaries and the LF2025 CONUS EVT/EVC/EVH
+    profile with EPSG:5070 output.
 
-    Revalidates geometry, estimates grid and illustrative array sizes, records
-    existing sample-limit conflicts, and writes a separate review request,
-    preflight report, and notes in a new folder. Get user consent for these
-    local writes. Requires no contact email and makes no network request.
+    Checks boundary geometry and estimates the raster grid and memory
+    needs. With your consent, writes a preparation request, check report,
+    and notes in a new local folder. On success, note down the exact folder
+    ID in artifacts.preparation_directory(for example, boundaryprep_20261209T210325_4cd8a18f).
+    Paste it into thePreparation Directory field in 3.1 Preview LANDFIRE Data Request.
+    Use the ID only, not a file path.
 
-    A prepared request is NOT execution-ready: service limits/contract were
-    not checked, and the existing sample submitter cannot use this document.
-    No download, boundary clipping, classification, crosswalk approval,
-    generalization or legal-boundary verification is performed.
+    This step does not contact the data service, check its limits, submit a
+    job, download data, or create maps. It does not approve the boundary,
+    verify legal authority, or approve cover-type rules.
 
-    Returns a structured prepared-review result or failure; partial writes
-    are marked FAILED_DO_NOT_USE.json where possible.
+    Returns a preparation result or a failure. If a partial write occurs,
+    the tool marks it FAILED_DO_NOT_USE.json where possible.
     """
     return prepare_boundary_mapping_request(OUTPUT_FOLDER, request)
 
@@ -7009,7 +7031,7 @@ class ReviewPackageExportRequest(BaseModel):
     )
 
 
-@mcp.tool()
+@mcp.tool(name="exportArcGisProReviewPackage", title="3.7 Export ArcGIS Pro Review Package")
 def export_arcgis_review_package(request: ReviewPackageExportRequest) -> dict:
     """Package existing preliminary rasters and optional raw polygons; return a temporary link.
 
@@ -7057,15 +7079,44 @@ from source_configuration_workflow import (
 )
 
 
-@mcp.tool()
-def review_candidate_source_configuration(request: SourceReviewRequest) -> dict:
-    """Inspect a boundary acquisition and review proposed candidate classes.
+from pathlib import Path
 
-    Read-only. Requires an existing boundary-acquisition ID in this runtime
-    and the pinned local LF2025 reference. Validates collection artifact
-    hashes, LF2025 CONUS band descriptions, EPSG:5070 north-up 30 m grid,
-    reference checksum, and provenance. Counts actual EVT cells inside
-    the selected boundary.
+from mcp.server.mcpserver import Context
+from pydantic import BaseModel
+
+
+class WorkbookExportConfirmation(BaseModel):
+    confirm: bool
+
+
+@mcp.tool(name="reviewProposedCoverTypeRules", title="3.3a Review LANDFIRE Codes and Draft Cover-Type Rules")
+async def review_candidate_source_configuration(
+    request: SourceReviewRequest,
+    ctx: Context,
+    export_workbook: bool = False,
+) -> dict:
+    """First pass: enter only Acquisition Directory, using the ID from the
+    completed LANDFIRE acquisition. Leave Proposal unset. MapCP returns a
+    starter proposal with Classes and Decisions filled in from the observed
+    EVT codes. It does not group codes or assign forest-land status.
+
+    Second pass: supply Proposal only to review draft edits for this
+    acquisition. Classes defines the candidate map categories. Decisions
+    assigns each observed EVT code to a proposed category and records its
+    proposed forest-land treatment and any unresolved issues. Classes and
+    Decisions are required only when you supply Proposal. Keep the returned
+    source_configuration_sha256 when editing the starter proposal.
+
+    A proposal is not an approved crosswalk. This tool does not save rules,
+    approve assignments, or create maps.
+
+    Inspect a boundary acquisition and review proposed candidate classes.
+
+    Read-only unless Export Workbook is selected and confirmed. Requires
+    an existing boundary-acquisition ID in this runtime and the pinned local
+    LF2025 reference. Validates collection artifact hashes, LF2025 CONUS band
+    descriptions, EPSG:5070 north-up 30 m grid, reference checksum, and
+    provenance. Counts actual EVT cells inside the selected boundary.
 
     Without a proposal, preserves source EVT identities and leaves forest-land
     status unknown. Use returned source_configuration.configuration_sha256
@@ -7077,20 +7128,249 @@ def review_candidate_source_configuration(request: SourceReviewRequest) -> dict:
     run-bound evidence, and source/proposal/review digests. Forest-land
     values remain proposals, not approved assignments. Unknown is not nonforest.
 
-    No network, downloads, file writes, configuration saving, approval,
-    mapping, polygons, or export. No arbitrary paths or URLs are accepted.
-    Supports at most 200 observed codes and a bounded response; incompatible,
-    changed, missing, or oversized inputs fail without sample substitution.
+    Export Workbook creates a draft Excel workbook from the first-pass review
+    only, after explicit confirmation in the client. Leave Proposal unset for
+    export. An existing workbook is never overwritten. No network, downloads,
+    crosswalk saving or approval, mapping, or polygons. No arbitrary paths
+    or URLs are accepted.
 
     Band descriptions and pinned reference association do not independently
     authenticate product metadata. Results do not establish full-boundary
     coverage, legal authority, field accuracy, or Tribal approval.
     """
-    return _review_source_configuration(
-        OUTPUT_FOLDER, _PROJECT_DATA_DIR, request
+    from starlette.concurrency import run_in_threadpool
+    from source_configuration_workflow import review_source_configuration
+
+    result = await run_in_threadpool(
+        _review_source_configuration, OUTPUT_FOLDER, _PROJECT_DATA_DIR, request
     )
+    if not export_workbook:
+        return result
 
+    if result.get("status") != "draft_review_complete_requires_human_review":
+        return result
+    if request.proposal is not None:
+        return {**result, "workbook_status": "leave_proposal_unset_for_export"}
 
+    from tempfile import TemporaryDirectory
+    from crosswalk_workbook import write_workbook
+
+    acq = result["acquisition_directory"]
+    filename = f"{acq}_decisions.xlsx"
+    folder = Path(__file__).resolve().parent / "crosswalk_work"
+    target = folder / filename
+    relative_target = f"crosswalk_work/{filename}"
+    if folder.is_symlink() or folder.resolve().parent != folder.parent:
+        return {**result, "workbook_status": "output_folder_not_controlled"}
+    if target.exists() or target.is_symlink():
+        return {
+            **result,
+            "workbook_status": "already_exists",
+            "existing_workbook": relative_target,
+        }
+
+    review = result["review"]
+    try:
+        answer = await ctx.elicit(
+            message=(
+                f"Create one draft Excel workbook at {relative_target}?\n"
+                f"Acquisition: {acq}\n"
+                f"Review SHA-256: {review['review_sha256']}\n"
+                "This does not approve a crosswalk or create maps."
+            ),
+            schema=WorkbookExportConfirmation,
+        )
+    except Exception:
+        return {**result, "workbook_status": "confirmation_unavailable"}
+
+    if answer.action != "accept" or getattr(answer.data, "confirm", False) is not True:
+        return {**result, "workbook_status": "not_confirmed"}
+
+    rows = []
+    for row in review["source_rows"]:
+        attrs = row["source_attributes"]
+        rows.append({
+            "source_evt_code": row["source_evt_code"],
+            "official_name": row.get("official_name") or "",
+            "evt_group": attrs.get("EVT_GP_N") or "",
+            "evt_lifeform": attrs.get("EVT_LF") or "",
+            "evt_class": attrs.get("EVT_CLASS") or "",
+            "approx_acres": row["acres"],
+        })
+
+    metadata = {
+        "acquisition_directory": acq,
+        "source_configuration_sha256": result["source_configuration"]["configuration_sha256"],
+    }
+
+    def save_workbook():
+        if folder.is_symlink() or folder.resolve().parent != folder.parent:
+            raise OSError("Uncontrolled workbook folder")
+        folder.mkdir(exist_ok=True)
+        with TemporaryDirectory(dir=folder) as temp:
+            draft = Path(temp) / filename
+            write_workbook(draft, rows, metadata)
+            # Publish the completed file without replacing an existing target.
+            draft.hardlink_to if False else None
+            import os
+            os.link(draft, target)
+
+    try:
+        await run_in_threadpool(save_workbook)
+    except FileExistsError:
+        return {**result, "workbook_status": "already_exists"}
+    except Exception:
+        return {**result, "workbook_status": "write_failed"}
+
+    return {
+        **result,
+        "files_written": True,
+        "workbook_status": "draft_written",
+        "workbook": relative_target,
+        "workbook_rows": len(rows),
+    }
+
+@mcp.tool(
+    name="validateEditedCrosswalkWorkbook",
+    title="3.3b Validate Edited Crosswalk Workbook",
+)
+async def validate_edited_crosswalk_workbook(
+    workbook_filename: str,
+    ctx: Context,
+) -> dict:
+    """Validate an edited .xlsx workbook in the local crosswalk_work folder.
+
+    Enter a filename only, not a path. After validation, confirm the exact
+    local draft JSON write in Inspector. Existing drafts are not overwritten.
+    Does not approve a crosswalk, generate maps, or contact LANDFIRE.
+    """
+    import hashlib
+    import json
+    import re
+
+    from starlette.concurrency import run_in_threadpool
+    from crosswalk_workbook import WorkbookError, build_proposal, read_workbook
+
+    def failure(status, message):
+        return {"status": status, "message": message, "files_written": False}
+
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,160}\.xlsx", workbook_filename):
+        return failure("invalid_filename", "Enter only the .xlsx filename.")
+
+    root = Path(__file__).resolve().parent
+    folder = root / "crosswalk_work"
+    source = folder / workbook_filename
+    target = folder / f"{source.stem}_request.json"
+    relative_target = f"crosswalk_work/{target.name}"
+    max_workbook_bytes = 4 * 1024 * 1024
+
+    def check_source():
+        if (
+            folder.is_symlink()
+            or folder.resolve() != root / "crosswalk_work"
+            or source.is_symlink()
+            or source.resolve() != root / "crosswalk_work" / workbook_filename
+            or not source.is_file()
+        ):
+            raise ValueError("Workbook must be a regular file in crosswalk_work.")
+
+    def workbook_digest():
+        check_source()
+        with source.open("rb") as stream:
+            data = stream.read(max_workbook_bytes + 1)
+        if len(data) > max_workbook_bytes:
+            raise ValueError("Workbook exceeds the 4 MiB input limit.")
+        return hashlib.sha256(data).hexdigest()
+
+    def prepare():
+        from zipfile import ZipFile
+
+        before = workbook_digest()
+        with ZipFile(source) as archive:
+            members = archive.infolist()
+            if len(members) > 128 or sum(m.file_size for m in members) > 16 * 1024 * 1024:
+                raise ValueError("Workbook contents exceed the import limits.")
+
+        acquisition, source_sha, proposal, summary = build_proposal(
+            read_workbook(source)
+        )
+        if workbook_digest() != before:
+            raise ValueError("Workbook changed during review. Save it and retry.")
+
+        request = {"acquisition_directory": acquisition, "proposal": proposal}
+        validated = SourceReviewRequest.model_validate(request)
+        review = _review_source_configuration(
+            OUTPUT_FOLDER, _PROJECT_DATA_DIR, validated
+        )
+        if review.get("status") != "draft_review_complete_requires_human_review":
+            detail = review.get("error") or review.get("errors")
+            raise ValueError(f"MapCP rejected the draft: {str(detail)[:500]}")
+
+        payload = json.dumps(request, indent=2, allow_nan=False).encode("utf-8")
+        return acquisition, before, payload, summary
+
+    try:
+        if target.exists() or target.is_symlink():
+            return failure("already_exists", f"Will not overwrite {relative_target}.")
+        acquisition, source_digest, payload, summary = await run_in_threadpool(prepare)
+    except (WorkbookError, ValueError) as exc:
+        return failure("validation_failed", str(exc)[:600])
+    except Exception as exc:
+        return failure("workbook_unreadable", f"Could not read workbook: {type(exc).__name__}.")
+
+    draft_digest = hashlib.sha256(payload).hexdigest()
+    try:
+        answer = await ctx.elicit(
+            message=(
+                f"Write one draft request to {relative_target}?\n"
+                f"Workbook: {workbook_filename}\n"
+                f"Acquisition: {acquisition}\n"
+                f"Draft JSON SHA-256: {draft_digest}\n"
+                "This does not approve the crosswalk or create maps."
+            ),
+            schema=WorkbookExportConfirmation,
+        )
+    except Exception:
+        return failure("confirmation_unavailable", "Inspector could not confirm the write.")
+
+    if answer.action != "accept" or getattr(answer.data, "confirm", False) is not True:
+        return failure("not_confirmed", "No draft was written.")
+
+    def save():
+        import os
+        from tempfile import TemporaryDirectory
+
+        if workbook_digest() != source_digest:
+            raise ValueError("Workbook changed after validation. Run 3.3b again.")
+        with TemporaryDirectory(dir=folder) as temp:
+            temporary = Path(temp) / target.name
+            temporary.write_bytes(payload)
+            os.link(temporary, target)  # Publish without replacing an existing file.
+
+    try:
+        await run_in_threadpool(save)
+    except FileExistsError:
+        return failure("already_exists", f"Will not overwrite {relative_target}.")
+    except ValueError as exc:
+        return failure("workbook_changed", str(exc))
+    except OSError as exc:
+        return failure(
+            "write_failed",
+            f"Could not publish the draft ({type(exc).__name__}); check the output folder.",
+        )
+
+    return {
+        "status": "draft_request_written",
+        "files_written": True,
+        "acquisition_directory": acquisition,
+        "draft_request_filename": target.name,
+        "draft_request": relative_target,
+        "draft_request_sha256": draft_digest,
+        "proposed_class_summary": summary[:20],
+        "proposed_class_count": len(summary),
+        "crosswalk_approved": False,
+        "next_step": "Approve the validated crosswalk separately before running 3.4.",
+    }
 
 from boundary_acquisition import (
     AcquisitionResult as BoundaryAcquisitionResult,
@@ -7116,11 +7396,18 @@ class BoundarySourcePreviewRequest(BaseModel):
     preparation_directory: str = Field(
         pattern=r"^boundaryprep_[A-Za-z0-9_-]+$",
         max_length=240,
-        description="Exact preparation-directory ID returned by boundary preflight; never a path.",
+                description=(
+            "Copy artifacts.preparation_directory from step 3.0. "
+            "Example: boundaryprep_20261209T210325_4cd8a18f. "
+            "If an older 3.0 result does not show that field, look in "
+            "artifacts.prepared_request_json and copy the folder name "
+            "immediately before boundary_request.json. "
+            "Enter the folder ID only, not the full path or JSON filename."
+        ),
     )
 
 
-@mcp.tool()
+@mcp.tool(name="previewVegetationDataRequest", title="3.1 Preview LANDFIRE Data Request")
 def preview_boundary_source_submission(
     request: BoundarySourcePreviewRequest,
 ) -> BoundaryAcquisitionResult:
@@ -7143,7 +7430,7 @@ def preview_boundary_source_submission(
     )
 
 
-@mcp.tool()
+@mcp.tool(name="submitVegetationDataRequest", title="3.2 Submit LANDFIRE Data Request")
 def submit_boundary_source_job(
     request: BoundarySourceSubmitRequest,
 ) -> BoundaryAcquisitionResult:
@@ -7169,7 +7456,7 @@ def submit_boundary_source_job(
     return _submit_boundary_source_job(OUTPUT_FOLDER, request)
 
 
-@mcp.tool()
+@mcp.tool(name="checkVegetationDataJob", title="3.2a Check LANDFIRE Job Status (Required Before Collection)")
 def check_boundary_source_job(
     request: BoundarySourceStatusRequest,
 ) -> BoundaryAcquisitionResult:
@@ -7189,7 +7476,7 @@ def check_boundary_source_job(
     return _check_boundary_source_job(OUTPUT_FOLDER, request)
 
 
-@mcp.tool()
+@mcp.tool(name="collectVegetationData", title="3.3 Collect LANDFIRE Data When Ready")
 def collect_boundary_source_result(
     request: BoundarySourceCollectRequest,
 ) -> BoundaryAcquisitionResult:
@@ -7213,35 +7500,36 @@ def collect_boundary_source_result(
     return _collect_boundary_source_result(OUTPUT_FOLDER, request)
 
 
-@mcp.tool()
+@mcp.tool(name="previewCandidateMapping", title="3.4 Preview Cover-Type and Forest-Land Maps")
 def preview_boundary_candidate_mapping(
     request: BoundaryCandidatePreviewRequest,
 ) -> BoundaryCandidateMappingResult:
-    """Preview candidate mapping for an existing validated boundary acquisition.
+    """Preview candidate cover-type and forest-land results before creating maps.
 
-    Requires explicit selection of a suitable approved crosswalk. No pilot
-    crosswalk is chosen automatically. Run-bound configurations must match
-    their recorded acquisition, boundary, raster, and local approval record.
+    Use a validated boundary acquisition and explicitly select an approved
+    crosswalk (the rules that assign source vegetation codes to candidate
+    classes). No crosswalk is selected automatically. A run-bound crosswalk
+    must match its recorded acquisition, boundary, raster, and approval record.
 
-    Obtain approval for in-memory classification and a new local report.
-    Revalidates inputs, calculates class and forest-land acreage, cell closure,
-    raw four-neighbor patch counts, and current raw-polygon limit comparisons.
-    Writes a preview report only; no mapped raster or polygon is written.
+    Get approval before running the in-memory classification and writing the
+    local preview report. The report shows candidate acreage, whether the
+    cell counts balance, and the number of raw patches compared with polygon
+    processing limits. Patches are groups of same-class cells that share edges.
+    Uncertain classes and NoData remain accounted for.
 
-    small_patch_threshold_m2 is a reporting threshold only, not permission
-    to generalize or remove patches. Preserves existing crosswalk decisions,
-    uncertain status, NoData accounting, and source limitations.
+    The small-patch threshold affects reporting only. It does not remove or
+    merge patches. No mapped rasters or polygons are written.
 
-    Returns the exact preview-directory ID required for create. Passing preview
-    limits does not prove polygon execution, package size, or full coverage.
-    Missing, changed, or incompatible inputs return a structured failure.
+    Use the exact preview-directory ID in 3.5 Create Cover-Type and Forest-Land
+    Maps after separate approval of that run. A successful preview does not
+    confirm full coverage, polygon creation, or final package size.
     """
     return _preview_boundary_candidate_mapping(
         OUTPUT_FOLDER, request, project_data_root=_PROJECT_DATA_DIR
     )
 
 
-@mcp.tool()
+@mcp.tool(name="createBoundaryCandidateMaps", title="3.5 Create Cover-Type and Forest-Land Maps")
 def create_boundary_candidate_mapping(
     request: BoundaryCandidateCreateRequest,
 ) -> BoundaryCandidateMappingResult:
@@ -7269,25 +7557,60 @@ def create_boundary_candidate_mapping(
     )
 
 
-from configuration_browser_mcp import register_configuration_browser_tools
+# Browser review tools are not exposed through MCP.
+# Local operators approve and save crosswalks using crosswalk_configuration_save.py.
 
-register_configuration_browser_tools(mcp, OUTPUT_FOLDER, _PROJECT_DATA_DIR)
+from naip_export import (
+    NaipExportPlanRequest,
+    NaipSavePlanRequest,
+    build_naip_export_plan,
+)
 
-from naip_export import NaipExportPlanRequest, build_naip_export_plan
 
-
-@mcp.tool()
+@mcp.tool(name="estimateNaipDownload", title="2.1 Estimate NAIP Tiles and Size")
 def plan_naip_export(request: NaipExportPlanRequest) -> dict:
     """Plan a tiled NAIP export for a saved boundary using an allowlisted source.
 
+    For general imagery review, choose explicit and enter 0.6 for Pixel Size M.
+    Use 0.3 for finer detail when the source imagery is available at 30 cm
+    and the service can deliver it. Use 1 or larger for a quicker overview
+    with less fine detail. Larger pixels generally mean fewer tiles and a
+    faster export; smaller pixels cannot add detail missing from the source.
+
+    In explicit mode, pixel_size_m is the width and height of one output pixel
+    in meters on the EPSG:5070 grid. In service_spacing mode, leave Pixel Size M
+    blank. That mode uses the service's reported projected grid spacing where
+    supported, not necessarily the resolution of the original imagery.
+
     Reads public ImageServer metadata only. Downloads no imagery pixels,
     writes no files, and does not verify coverage or authorize export.
-    Use service_spacing to plan in the service's reported projected grid
-    units, or explicit with pixel_size_m to plan in EPSG:5070.
     """
     return build_naip_export_plan(OUTPUT_FOLDER, request)
 
-@mcp.tool()
+from prepare_naip_review import prepare_naip_review
+
+
+@mcp.tool(name="saveNaipDownloadPlan", title="2.2 Save NAIP Download Plan")
+def save_naip_review_draft(request: NaipSavePlanRequest) -> dict:
+    """Save a NAIP full-grid draft for local review. Downloads no imagery.
+
+    Requires a boundary confirmation_id recorded by the operator for the
+    current boundary file. Writes one draft file in the server's fixed
+    naip_review_drafts folder and returns its plan_id and sha256. Saving
+    a draft does not approve execution or verify coverage.
+    """
+    plan_root = OUTPUT_FOLDER / "naip_review_drafts"
+    if plan_root.is_symlink() or not plan_root.is_dir():
+        return {
+            "status": "not_saved",
+            "message": "The naip_review_drafts folder is missing in outputs.",
+        }
+    try:
+        return prepare_naip_review(OUTPUT_FOLDER, plan_root, request)
+    except ValueError as error:
+        return {"status": "not_saved", "message": str(error)}
+
+# Legacy Havasupai-only progress helper; not exposed as an MCP tool.
 def check_naip_imagery_job(job_id: str) -> dict:
     """Report local file progress for the known Havasupai NAIP job.
 
@@ -7383,7 +7706,7 @@ class SavedNaipDraftReviewRequest(BaseModel):
     )
 
 
-@mcp.tool()
+@mcp.tool(name="reviewSavedNaipPlan", title="NAIP Optional: Verify a Saved Plan")
 def review_saved_naip_draft(request: SavedNaipDraftReviewRequest) -> dict:
     """Verify one saved NAIP draft and report whether its boundary still matches.
 
@@ -7442,7 +7765,7 @@ class NaipExportPreflightRequest(BaseModel):
     )
 
 
-@mcp.tool()
+@mcp.tool(name="checkNaipPlanReadiness", title="2.4 Check NAIP Plan Readiness")
 def preflight_naip_export(request: NaipExportPreflightRequest) -> dict:
     """Check a saved USDA NAIP draft and report blockers.
 
@@ -7470,7 +7793,7 @@ class NaipExportProgressRequest(BaseModel):
     )
 
 
-@mcp.tool()
+@mcp.tool(name="checkNaipDownloadProgress", title="NAIP Status: Check Download Progress")
 def check_naip_export_progress(request: NaipExportProgressRequest) -> dict:
     """Report local tile progress for one saved USDA NAIP plan.
 
@@ -7519,7 +7842,7 @@ class NaipExportRunRequest(BaseModel):
     expected_sha256: str = Field(pattern=r"^[0-9a-f]{64}$")
 
 
-@mcp.tool()
+@mcp.tool(name="startNaipDownload", title="2.6 Start NAIP Download")
 def run_naip_export(request: NaipExportRunRequest) -> dict:
     """Start the full USDA NAIP download for one saved, locally approved plan.
 
@@ -7549,7 +7872,7 @@ class NaipRunApprovalRequest(BaseModel):
     )
 
 
-@mcp.tool()
+@mcp.tool(name="approveNaipDownloadPlan", title="2.5 Approve Saved NAIP Plan")
 def approve_naip_run(request: NaipRunApprovalRequest) -> dict:
     """Record approval for one saved USDA NAIP plan, after you review its workload.
 
@@ -7568,7 +7891,7 @@ def approve_naip_run(request: NaipRunApprovalRequest) -> dict:
 from naip_usda_mcp_run import resume_full_run
 
 
-@mcp.tool()
+@mcp.tool(name="resumeNaipDownload", title="NAIP Recovery: Resume Stopped Download")
 def resume_naip_export(request: NaipExportRunRequest) -> dict:
     """Resume a stopped USDA NAIP run for one saved, locally approved plan.
 
@@ -7585,5 +7908,751 @@ def resume_naip_export(request: NaipExportRunRequest) -> dict:
     except (OSError, KeyError, TypeError):
         raise ToolError("NAIP run not resumed: could not verify the saved plan.") from None
 
+class NaipMosaicPreviewRequest(NaipExportRunRequest):
+    mosaic_name: str | None = Field(
+        default=None,
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,59}$",
+        description=(
+            "Optional TIFF name without .tif. Use 1–60 letters, digits, "
+            "underscores, or hyphens, starting with a letter or digit. "
+            "Omit to use the generated name."
+        ),
+    )
+
+@mcp.tool(
+    name="previewNaipReviewMosaic",
+    title="2.7 Preview Full Mosaic Inputs",
+)
+def preview_naip_review_mosaic(request: NaipMosaicPreviewRequest) -> dict:
+    """Check planned and downloaded tiles for a full NAIP mosaic.
+
+    Reads local files only. Does not launch ArcPy, certify boundary
+    coverage, or authorize a mosaic write.
+    """
+    import re
+    from pathlib import Path
+
+    from naip_reviewed_plan import load_naip_plan_draft
+    from naip_usda_mcp_run import read_run_status
+
+    root = Path(OUTPUT_FOLDER).resolve()
+    try:
+        draft = load_naip_plan_draft(
+            root / "naip_review_drafts",
+            request.plan_id,
+            expected_sha256=request.expected_sha256,
+        )
+        destination_id = draft["destination_id"]
+        if not re.fullmatch(r"[A-Za-z0-9_-]+", destination_id):
+            raise ValueError("Invalid saved destination ID.")
+
+        run_dir = root / f"{destination_id}_full_run1"
+        if run_dir.is_symlink() or run_dir.is_junction() or not run_dir.is_dir():
+            raise ValueError("Expected a regular local NAIP run directory.")
+
+        planned = [
+            (int(group["segment_number"]), item["tile_id"])
+            for group in draft["request_groups"]
+            for item in group["requests"]
+        ]
+        expected = set(planned)
+        if not expected or len(expected) != len(planned):
+            raise ValueError("Saved plan has no tiles or has duplicate tile IDs.")
+
+        observed = set()
+        for segment in run_dir.glob("segment_*"):
+            match = re.fullmatch(r"segment_(\d+)", segment.name)
+            if (
+                match is None
+                or segment.is_symlink()
+                or segment.is_junction()
+                or not segment.is_dir()
+            ):
+                raise ValueError("Unexpected or redirected NAIP segment directory.")
+            segment_number = int(match.group(1))
+            for tile in segment.glob("r*_c*.tif"):
+                if tile.is_symlink() or not tile.is_file():
+                    raise ValueError("Expected regular NAIP tile files.")
+                key = (segment_number, tile.stem)
+                if key in observed:
+                    raise ValueError("Duplicate tile identity in the run folder.")
+                observed.add(key)
+
+        missing = expected - observed
+        unexpected = observed - expected
+        name = request.mosaic_name
+        if name is not None and re.fullmatch(
+            r"CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9]", name, re.IGNORECASE
+        ):
+            raise ToolError("That name is reserved by Windows. Choose another mosaic name.")
+
+        mosaic = root / (
+            f"{name}.tif" if name is not None
+            else f"{run_dir.name}_mosaic_full.tif"
+        )
+        mosaic_present = mosaic.exists() or mosaic.is_symlink()
+        verified_tiles = None
+        verification_error = None
+
+        if missing or unexpected:
+            status = "tile_inventory_mismatch"
+        else:
+            try:
+                verified_tiles = verify_mosaic_tiles(
+                    run_dir,
+                    draft=draft,
+                    draft_sha256=request.expected_sha256,
+                )
+            except (OSError, ValueError, RuntimeError) as exc:
+                status = "tile_verification_failed"
+                verification_error = (
+                    str(exc) if type(exc) is ValueError
+                    else "Could not verify the downloaded segment records."
+                )
+            else:
+                status = "already_exists" if mosaic_present else "tiles_verified"
+
+        return {
+            "status": status,
+            "plan_id": request.plan_id,
+            "run_directory": run_dir.name,
+            "expected_tiles": len(expected),
+            "observed_tiles": len(observed),
+            "missing_tiles": len(missing),
+            "unexpected_tiles": len(unexpected),
+            "mosaic_filename": mosaic.name,
+            "mosaic_present": mosaic_present,
+            "download_status": read_run_status(root, destination_id),
+            "verified_tiles": verified_tiles,
+            "verification_error": verification_error,
+            "note": (
+                "No mosaic was written or opened. Tile verification does not "
+                "establish boundary coverage or ArcPy readiness."
+            ),
+        }
+    except (OSError, ValueError, KeyError, TypeError):
+        raise ToolError(
+            "Could not preview the NAIP mosaic. Check the saved plan ID, "
+            "draft SHA-256, and local run directory."
+        ) from None
+
+class NaipMosaicApprovalRequest(NaipMosaicPreviewRequest):
+    confirmation: str = Field(
+        pattern=r"^APPROVE$",
+        description="After reviewing the exact mosaic in Inspector, type APPROVE.",
+    )
+
+
+class NaipMosaicCreateRequest(NaipExportRunRequest):
+    mosaic_approval_id: str = Field(
+        pattern=r"^[0-9a-f]{32}$",
+        description="Exact ID returned by Approve Full Mosaic.",
+    )
+
+
+def _naip_mosaic_binding(request, *, mosaic_name=None):
+    """Resolve and verify the current full-run inputs without writing."""
+    import hashlib
+    import json
+    from pathlib import Path
+
+    review = preview_naip_review_mosaic(
+        NaipMosaicPreviewRequest(
+            plan_id=request.plan_id,
+            expected_sha256=request.expected_sha256,
+            mosaic_name=mosaic_name,
+        )
+    )
+
+    if review["status"] == "already_exists":
+        return review, None
+    if review["status"] != "tiles_verified":
+        raise ToolError(
+            f"Mosaic blocked: {review['status']}. "
+            "Run Check Mosaic Inputs and resolve the reported issue."
+        )
+
+    root = Path(OUTPUT_FOLDER).resolve()
+    run_dir = root / review["run_directory"]
+    inventory = []
+    for tile in sorted(run_dir.glob("segment_*/r*_c*.tif")):
+        stat = tile.stat()
+        inventory.append(
+            (tile.relative_to(run_dir).as_posix(), stat.st_size, stat.st_mtime_ns)
+        )
+    if len(inventory) != review["verified_tiles"]:
+        raise ToolError("Tile inventory changed during verification. Preview again.")
+
+    inventory_sha256 = hashlib.sha256(
+        json.dumps(inventory, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    return review, {
+        "plan_id": request.plan_id,
+        "expected_sha256": request.expected_sha256,
+        "run_directory": review["run_directory"],
+        "tile_count": review["verified_tiles"],
+        "inventory_sha256": inventory_sha256,
+        "mosaic_name": mosaic_name,
+        "mosaic_filename": review["mosaic_filename"],
+    }
+
+
+def _naip_mosaic_receipt_folder():
+    from pathlib import Path
+
+    folder = Path(OUTPUT_FOLDER).resolve() / "naip_mosaic_approvals"
+    if folder.is_symlink() or folder.is_junction():
+        raise ToolError("Mosaic approval folder must not be a link or junction.")
+    return folder
+
+
+@mcp.tool(
+    name="approveNaipReviewMosaic",
+    title="2.8 Approve Full Mosaic",
+)
+def approve_naip_review_mosaic(request: NaipMosaicApprovalRequest) -> dict:
+    """Manual Inspector use only. Record approval; do not create a TIFF."""
+    import json
+    from uuid import uuid4
+
+    try:
+        review, binding = _naip_mosaic_binding(
+            request, mosaic_name=request.mosaic_name
+        )
+        if binding is None:
+            return review
+
+        folder = _naip_mosaic_receipt_folder()
+        folder.mkdir(exist_ok=True)
+        approval_id = uuid4().hex
+        with (folder / f"{approval_id}.json").open("x", encoding="utf-8") as file:
+            json.dump(binding, file)
+    except OSError:
+        raise ToolError("Could not verify or record mosaic approval.") from None
+
+    return {
+        "status": "approval_recorded",
+        "mosaic_approval_id": approval_id,
+        "plan_id": binding["plan_id"],
+        "verified_tiles": binding["tile_count"],
+        "mosaic_filename": binding["mosaic_filename"],
+        "note": "Approval recorded only. No TIFF was written.",
+    }
+
+
+@mcp.tool(
+    name="createNaipReviewMosaic",
+    title="2.9 Create Full Mosaic",
+)
+def create_naip_review_mosaic(request: NaipMosaicCreateRequest) -> dict:
+    """Manual Inspector use only. Create the exact approved local NAIP TIFF."""
+    import json
+    import os
+    import re
+    import subprocess
+    from pathlib import Path
+
+    try:
+        folder = _naip_mosaic_receipt_folder()
+        receipt = folder / f"{request.mosaic_approval_id}.json"
+        claim = folder / f"{request.mosaic_approval_id}.used"
+        if receipt.is_symlink() or receipt.is_junction() or not receipt.is_file():
+            raise ToolError("No matching mosaic approval receipt. Approve first.")
+
+        with receipt.open(encoding="utf-8") as file:
+            saved_binding = json.loads(file.read(4097))
+
+        if not isinstance(saved_binding, dict) or "mosaic_name" not in saved_binding:
+            raise ToolError("Preview and approve again using the updated mosaic tool.")
+
+        if (
+            saved_binding.get("plan_id") != request.plan_id
+            or saved_binding.get("expected_sha256") != request.expected_sha256
+        ):
+            raise ToolError("This mosaic approval belongs to a different saved plan.")
+
+        review, binding = _naip_mosaic_binding(
+            request, mosaic_name=saved_binding["mosaic_name"]
+        )
+        if binding is None:
+            return review
+
+        if saved_binding != binding:
+            raise ToolError("Mosaic approval no longer matches. Preview and approve again.")
+
+
+        if os.name != "nt":
+            raise ToolError("Mosaic creation requires the local Windows ArcGIS Pro host.")
+
+        program_files = os.environ.get("ProgramFiles")
+        if not program_files:
+            raise ToolError("Could not locate the local ArcGIS Pro installation.")
+        launcher = (
+            Path(program_files) / "ArcGIS" / "Pro" / "bin" / "Python"
+            / "Scripts" / "propy.bat"
+        )
+        helper = Path(__file__).resolve().parent / "scripts" / "mosaic_naip_arcpy.py"
+        root = Path(OUTPUT_FOLDER).resolve()
+        run_dir = root / binding["run_directory"]
+        output = root / binding["mosaic_filename"]
+
+        if not launcher.is_file() or not helper.is_file():
+            raise ToolError("ArcGIS Pro launcher or the fixed mosaic helper was not found.")
+
+        # A Windows batch launcher uses cmd.exe quoting rules. Accept only the
+        # fixed launcher/helper and controlled paths without shell metacharacters.
+        for path in (launcher, helper, run_dir):
+            if not re.fullmatch(r"[A-Za-z]:[\\A-Za-z0-9 _.\-()]+", str(path)):
+                raise ToolError("A local path is not supported by the batch launcher.")
+
+        if output.exists() or output.is_symlink():
+            return {"status": "already_exists", "mosaic_filename": output.name}
+
+        # Exclusive creation prevents two calls from claiming the same receipt.
+        try:
+            with claim.open("x", encoding="utf-8"):
+                pass
+        except FileExistsError:
+            raise ToolError("This mosaic approval was already used. Do not retry it.") from None
+
+        custom_name_args = (
+            ["--mosaic-name", binding["mosaic_name"]]
+            if binding["mosaic_name"] is not None
+            else []
+        )
+
+        completed = subprocess.run(
+            [
+                str(launcher), str(helper), str(run_dir),
+                "--scope", "full",
+                "--expected-total", str(binding["tile_count"]),
+                *custom_name_args,
+                "--write",
+            ],
+            cwd=str(helper.parent.parent),
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            errors="replace",
+            timeout=600,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        raise ToolError(
+            "Mosaic timed out. The approval was consumed. Check for an active "
+            "ArcGIS process or partial output before attempting another run."
+        ) from None
+    except (OSError, ValueError):
+        raise ToolError("Could not read the approval or start the local mosaic helper.") from None
+
+    if (
+        completed.returncode != 0
+        or "Created and checked raster metadata:" not in completed.stdout
+        or not output.is_file()
+    ):
+        raise ToolError(
+            "The helper did not confirm a verified TIFF. Approval was consumed. "
+            "Do not use any partial output or retry until you inspect the failure."
+        )
+
+    return {
+        "status": "created",
+        "mosaic_filename": output.name,
+        "verified_tiles": binding["tile_count"],
+        "note": "Raster metadata checked. Open in ArcGIS Pro for visual review.",
+    }
+
+class ValidatedCrosswalkApprovalRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    draft_request_filename: str = Field(
+        pattern=r"^[A-Za-z0-9_-]{1,160}_request\.json$",
+        description="Exact draft_request_filename returned by 3.3b, not a path.",
+    )
+    draft_request_sha256: str = Field(
+        pattern=r"^[0-9a-f]{64}$",
+        description="Exact draft_request_sha256 returned by 3.3b.",
+    )
+    configuration_id: str = Field(
+        pattern=r"^[A-Za-z0-9][A-Za-z0-9_-]{0,49}$",
+        description="Short project crosswalk ID, for example otoe_evt.",
+    )
+    version: str = Field(
+        pattern=r"^v[1-9][0-9]{0,3}$",
+        description="Unused version for this ID, for example v1.",
+    )
+
+
+async def approve_validated_crosswalk(
+    request: ValidatedCrosswalkApprovalRequest, ctx: Context
+) -> dict:
+    """Review and approve one exact 3.3b draft in local MCP Inspector.
+
+    Confirm the displayed EVT assignments and forest-land treatment before
+    saving. Writes a versioned crosswalk and approval record without overwrite.
+    Returns the filename for 3.4. Does not run mapping or grant Tribal approval.
+    """
+    from starlette.concurrency import run_in_threadpool
+    from crosswalk_configuration_save import (
+        _build_documents, _digest, _read, _write_documents,
+        validate_run_binding,
+    )
+
+    folder = Path(__file__).resolve().parent / "crosswalk_work"
+    draft = folder / request.draft_request_filename
+    project_data = Path(__file__).resolve().parent / "project_data"
+
+    def prepare():
+        if (
+            folder.resolve() != folder
+            or draft.resolve() != draft
+            or draft.is_symlink()
+            or not draft.is_file()
+        ):
+            raise ValueError("Expected a regular draft file in crosswalk_work.")
+        with draft.open("rb") as stream:
+            payload = stream.read(5_000_001)
+        if len(payload) > 5_000_000:
+            raise ValueError("Draft exceeds the 5 MB limit.")
+        if sha256(payload).hexdigest() != request.draft_request_sha256:
+            raise ValueError("Draft SHA-256 differs from the 3.3b result.")
+        source_request = SourceReviewRequest.model_validate_json(payload)
+        if source_request.proposal is None:
+            raise ValueError("Draft has no edited crosswalk proposal.")
+
+        from source_configuration_workflow import review_source_configuration
+        result = review_source_configuration(
+            OUTPUT_FOLDER, project_data, source_request
+        )
+        return result, _build_documents(
+            result, request.configuration_id, request.version
+        )
+
+    def targets(name, record_name):
+        paths = (
+            project_data / "run_crosswalks" / name,
+            project_data / "approvals" / record_name,
+        )
+        for path in paths:
+            if path.parent.resolve() != path.parent or path.is_symlink():
+                raise ValueError("Crosswalk or approval location is not controlled.")
+            if path.exists():
+                raise ValueError(
+                    f"{path.name} already exists. Nothing will be overwritten."
+                )
+        return paths
+
+    def stopped(status, message):
+        return {
+            "status": status,
+            "message": message,
+            "crosswalk_approved": False,
+        }
+
+    try:
+        reviewed, documents = await run_in_threadpool(prepare)
+        name, crosswalk, record_name, _ = documents
+        targets(name, record_name)
+    except ValueError as exc:
+        return stopped("approval_blocked", str(exc)[:500])
+    except OSError:
+        return stopped("approval_blocked", "Could not read the draft or inputs.")
+
+    labels = {
+        row["output_code"]: row["reviewed_label"]
+        for row in crosswalk["output_code_table"]
+        if "reviewed_label" in row
+    }
+    assignments = []
+    for row in crosswalk["entries"]:
+        forest_land = {True: "Yes", False: "No", None: "Unknown"}[
+            row["candidate_forest_land"]
+        ]
+        assignment = {
+            "evt": row["evt_code"],
+            "class": labels[row["output_code"]],
+            "forest_land": forest_land,
+        }
+        if row["unresolved"]:
+            assignment["unresolved"] = row["unresolved"]
+        assignments.append(assignment)
+
+    details = "\n".join(json.dumps(row, ensure_ascii=True) for row in assignments)
+    message = (
+        f"Approve and save {name} and {record_name}?\n"
+        f"Acquisition: {reviewed['acquisition_directory']}\n"
+        f"Draft: {draft.name}\n"
+        f"Draft SHA-256: {request.draft_request_sha256}\n"
+        f"Review SHA-256: {crosswalk['review_sha256']}\n"
+        "Review every assignment and unresolved item below. "
+        "This saves a preliminary local configuration only. "
+        "It does not create maps or record Tribal approval.\n\n"
+        f"{details}"
+    )
+    if len(message) > 24_000:
+        return stopped("approval_blocked", "Full review exceeds the prompt limit.")
+
+    try:
+        answer = await ctx.elicit(
+            message=message, schema=WorkbookExportConfirmation
+        )
+    except Exception:
+        return stopped(
+            "confirmation_unavailable", "Inspector could not confirm the save."
+        )
+    if answer.action != "accept" or getattr(answer.data, "confirm", False) is not True:
+        return stopped("not_confirmed", "Nothing was saved.")
+
+    def save():
+        fresh, rebuilt = prepare()
+        if fresh != reviewed:
+            raise ValueError("Review inputs changed after confirmation.")
+        filename, payload, receipt_name, receipt = rebuilt
+        target, _ = targets(filename, receipt_name)
+        payload.pop("approval_record_sha256")
+        receipt["approval_method"] = "local_operator_mcp_elicitation"
+        receipt["draft_request_filename"] = request.draft_request_filename
+        receipt["draft_request_sha256"] = request.draft_request_sha256
+        payload["approval_record_sha256"] = _digest(receipt)
+        _write_documents(project_data, filename, payload, receipt_name, receipt)
+
+        saved = _read(target)
+        binding = payload["run_binding"]
+        validate_run_binding(
+            project_data,
+            fresh["acquisition_directory"],
+            {
+                "boundary_sha256": binding["boundary_sha256"],
+                "extract": {"geotiff_sha256": binding["source_raster_sha256"]},
+            },
+            saved,
+        )
+        return filename
+
+    try:
+        filename = await run_in_threadpool(save)
+    except (ValueError, OSError):
+        return stopped(
+            "save_not_verified",
+            "No filename was released for mapping. Inputs may have changed "
+            "or a partial file may remain. Inspect before retrying.",
+        )
+
+    return {
+        "status": "crosswalk_approved",
+        "crosswalk_approved": True,
+        "acquisition_directory": reviewed["acquisition_directory"],
+        "crosswalk_filename": filename,
+        "classification_performed": False,
+    }
+
+class LocalReviewPackageRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    methods_filename: str = Field(
+        pattern=r"^cmap_[0-9a-f]{8}_v[1-9][0-9]{0,3}_methods\.json$",
+        description="Exact methods JSON filename from 3.5, not a path.",
+    )
+    raw_run_directory: str = Field(
+        pattern=r"^rawpatch_[0-9a-fA-F]{8}_v[1-9][0-9]{0,3}_[0-9]{8}T[0-9]{6}_[0-9a-f]{6}$",
+        description="Matching rawpatch reference from 3.6, not a path.",
+    )
+
+
+async def build_local_arcgis_review_package(
+    request: LocalReviewPackageRequest, ctx: Context
+) -> dict:
+    """Build a local ZIP from existing MapCP rasters and matching raw polygons.
+
+    Requires explicit confirmation in Inspector. Writes only under
+    outputs/review_packages. No upload, link, or classification rerun.
+    """
+    from starlette.concurrency import run_in_threadpool
+    from review_package import ExportError, build_review_package
+
+    try:
+        answer = await ctx.elicit(
+            message=(
+                "Build a local ArcGIS Pro review ZIP from these exact inputs?\n\n"
+                f"Mapping methods: {request.methods_filename}\n"
+                f"Raw polygon run: {request.raw_run_directory}\n"
+                "Destination: outputs/review_packages (new package folder).\n\n"
+                "This checks both candidate rasters and the matching raw "
+                "polygons. It does not upload files or rerun classification."
+            ),
+            schema=WorkbookExportConfirmation,
+        )
+    except Exception:
+        return {
+            "status": "confirmation_unavailable",
+            "message": "Inspector could not confirm the build. No build started.",
+        }
+
+    if answer.action != "accept" or getattr(answer.data, "confirm", False) is not True:
+        return {"status": "not_confirmed", "message": "No build started."}
+
+    try:
+        result = await run_in_threadpool(
+            build_review_package,
+            OUTPUT_FOLDER,
+            request.methods_filename,
+            raw_run_directory=request.raw_run_directory,
+        )
+    except ExportError as exc:
+        return {
+            "status": "failed",
+            "error_code": exc.code,
+            "message": str(exc),
+            "classification_rerun": False,
+            "storage_uploaded": False,
+        }
+    except (OSError, ImportError) as exc:
+        return {
+            "status": "failed",
+            "error_code": type(exc).__name__,
+            "message": "The builder could not access a required file or dependency.",
+            "classification_rerun": False,
+            "storage_uploaded": False,
+        }
+
+    return {
+        **result,
+        "arcgis_pro_opening_verified": False,
+        "next_step": (
+            "Open the ZIP location in File Explorer, extract it, and follow "
+            "OPEN_IN_ARCGIS_PRO.md. Check the package scope and limitations."
+        ),
+    }
+
 if __name__ == "__main__":
+    import re
+    from pathlib import Path
+    import sys
+
+    mcp.tool(
+        name="buildLocalArcGisReviewPackage",
+        title="3.7a Build Local ArcGIS Pro Review Package",
+    )(build_local_arcgis_review_package)
+
+    mcp.tool(
+        name="confirmNaipBoundary",
+        title="2.1 Confirm Boundary for NAIP",
+    )(confirm_naip_boundary)
+
+    @mcp.tool(
+        name="importExistingProjectBoundary",
+        title="1.1b Import Existing Project Boundary",
+    )
+    async def import_existing_project_boundary(
+        boundary_folder: str,
+        source_filename: str,
+        label: str,
+        ctx: Context
+    ) -> dict:
+        """Use instead of BIA boundary search and download when you already
+        have a project boundary shapefile.
+
+        Keep the .shp, .shx, .dbf, and .prj files together in one subfolder
+        of boundary_intake, which is beside server.py. All four files must
+        have the same base name.
+
+        Example for boundary_intake/test_boundary/test_boundary.shp:
+            boundary_folder: test_boundary
+            source_filename: test_boundary.shp
+            label: test_boundary
+
+        Enter only the folder name and shapefile name, not a path.
+        Use lowercase letters, digits, and underscores for the label.
+
+        Saves a local GeoJSON and source record. Pass the returned
+        boundary_filename to 1.2 Inspect Saved Boundary. Import does not
+        approve the project extent or start any download.
+        """
+        from import_user_boundary import MAX_SOURCE_BYTES, import_boundary
+
+        def not_imported(message: str) -> dict:
+            return {"status": "not_imported", "message": message}
+
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,119}\.shp", source_filename, re.I):
+            return not_imported(
+                "Enter a .shp filename only, such as project_boundary.shp."
+            )
+
+        project_root = Path(__file__).resolve().parent
+        intake = project_root / "boundary_intake"
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9 _-]{0,119}", boundary_folder):
+            return not_imported(
+                "Enter one folder name inside boundary_intake, not a path."
+            )
+
+        folder = intake / boundary_folder
+        source = folder / source_filename
+
+        try:
+            if not intake.is_dir() or intake.resolve(strict=True) != intake:
+                return not_imported(
+                    "Use a regular boundary_intake folder beside server.py."
+                )
+
+            if not folder.is_dir() or folder.resolve(strict=True) != folder:
+                return not_imported(
+                    "Use a regular subfolder directly inside boundary_intake."
+                )
+            total_bytes = 0
+            for suffix in (source.suffix, ".shx", ".dbf", ".prj"):
+                part = source.with_suffix(suffix)
+                if not part.is_file():
+                    return not_imported(f"Missing required shapefile component: {part.name}.")
+                if part.is_symlink() or part.resolve(strict=True).parent != folder:
+                    return not_imported(
+                        "Shapefile components must be regular files in the selected boundary_intake subfolder."
+                    )
+                total_bytes += part.stat().st_size
+
+            if total_bytes > MAX_SOURCE_BYTES:
+                return not_imported("The required shapefile components exceed 50 MiB combined.")
+
+            destination = project_root / "outputs"
+            try:
+                answer = await ctx.elicit(
+                    message=(
+                        "Import this shapefile as a local review boundary?\n\n"
+                        f"Source: {source.relative_to(project_root).as_posix()}\n"
+                        f"Output label: {label}\n"
+                        "Destination: outputs/ (new GeoJSON and source record).\n\n"
+                        "This does not approve the project extent or start a download."
+                    ),
+                    schema=WorkbookExportConfirmation,
+                )
+            except Exception:
+                return not_imported("Inspector could not confirm the import. Nothing was written.")
+
+            if answer.action != "accept" or getattr(answer.data, "confirm", False) is not True:
+                return not_imported("Import not confirmed. Nothing was written.")
+
+            from starlette.concurrency import run_in_threadpool
+
+            record = await run_in_threadpool(import_boundary, source, label, destination)
+        except ValueError as error:
+            return not_imported(str(error))
+        except (OSError, RuntimeError):
+            return not_imported(
+                "Could not read the shapefile or save the local output. "
+                "Check the shapefile components and that outputs is writable."
+            )
+
+        return {
+            "status": "imported_review_required",
+            "boundary_filename": record["boundary_filename"],
+            "area_acres_epsg5070": record["area_acres_epsg5070"],
+            "boundary_source": "user_supplied",
+            "boundary_approved": False,
+            "next_step": "Pass boundary_filename to 1.2 Inspect Saved Boundary.",
+        }
+
+    mcp.tool(
+        name="approveValidatedCrosswalk",
+        title="3.3c Approve Validated Crosswalk",
+    )(approve_validated_crosswalk)
+
     mcp.run(transport="stdio")

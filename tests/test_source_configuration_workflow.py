@@ -109,3 +109,27 @@ def test_mismatched_proposal_rejected(run):
 def test_changed_reference_rejected(run):
     (run[3] / "LF2025_EVT.csv").write_bytes(b"changed")
     assert call(run)["status"] == "failed"
+
+def test_collection_profile_pin_is_required_for_v2(run):
+    from landfire_source_profile import PROFILE, PROFILE_SHA256
+
+    path = run[0] / "bacq_synthetic" / "collection.json"
+    document = json.loads(path.read_text(encoding="utf-8"))
+    ok = "draft_review_complete_requires_human_review"
+    assert call(run)["status"] == ok
+
+    document.update(
+        document_type="mapcp_boundary_collection_v2",
+        product_profile=PROFILE.id,
+        product_profile_sha256=PROFILE_SHA256,
+    )
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert call(run)["status"] == ok
+
+    document["product_profile_sha256"] = "0" * 64
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert call(run)["status"] == "failed"
+
+    del document["product_profile_sha256"]
+    path.write_text(json.dumps(document), encoding="utf-8")
+    assert call(run)["status"] == "failed"

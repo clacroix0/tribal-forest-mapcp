@@ -22,16 +22,17 @@ import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
 
 from boundary_mapping_preflight import PRODUCTS, inspect_boundary_frame
+from landfire_source_profile import PROFILE, PROFILE_SHA256, validate_profile_pin
 
 # --- Fixed, reviewed service constants (same conventions as the working sample workflow) ---
 SUBMIT_URL = "https://lfps.usgs.gov/api/job/submit"
 STATUS_URL = "https://lfps.usgs.gov/api/job/status"
 OUTPUT_HOST = "lfps.usgs.gov"
 OUTPUT_PATH_PREFIX = "/arcgis/rest/directories/arcgisjobs/landfireproductservice_gpserver/"
-EXPECTED_BANDS = ["LF2025_EVT_CONUS", "LF2025_EVC_CONUS", "LF2025_EVH_CONUS"]
+EXPECTED_BANDS = list(PROFILE.band_names)
 EXPECTED_XML = [f"{name}.xml" for name in EXPECTED_BANDS]
-OUTPUT_EPSG = 5070
-NODATA_FILL = -9999
+OUTPUT_EPSG = PROFILE.grid.epsg
+NODATA_FILL = PROFILE.grid.nodata
 MAX_JSON_BYTES = 5_000_000
 JOB_ID_PATTERN = r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"
 EMAIL_PATTERN = r"[A-Za-z0-9._%+\-]{1,64}@[A-Za-z0-9.\-]{1,190}\.[A-Za-z]{2,24}"
@@ -171,6 +172,21 @@ def _load_prepared(root: Path, preparation_directory: str) -> dict:
         raise AcquisitionError("Not a successful full-boundary preparation document.")
     if proposal.get("products") != PRODUCTS:
         raise AcquisitionError("Unsupported product profile.")
+    if "product_profile_sha256" in proposal:
+        if (
+            proposal.get("product_profile") != PROFILE.id
+            or proposal["product_profile_sha256"] != PROFILE_SHA256
+        ):
+            raise AcquisitionError(
+                "The saved LANDFIRE profile does not match the loaded profile. "
+                "Review the source settings and prepare the request again."
+            )
+    elif PROFILE.release != "LF2025" or proposal.get(
+        "product_profile", PROFILE.id
+    ) != PROFILE.id:
+        raise AcquisitionError(
+            "An unpinned preparation can only use the original LF2025 profile."
+        )
     name = proposal.get("source_boundary_filename")
     if not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_.-]+\.geojson", name):
         raise AcquisitionError("Invalid boundary filename in preparation.")
@@ -212,6 +228,19 @@ def preview_boundary_submission(outputs_root: Path, preparation_directory: str) 
     except Exception as exc:
         return _failure("preview", [f"{type(exc).__name__}: {_redact(str(exc))}"])
 
+def _job_profile_fields(prepared: dict) -> dict:
+    proposal = prepared["proposal"]
+    if "product_profile_sha256" not in proposal:
+        return {"document_type": "mapcp_boundary_job_v1"}
+
+    validate_profile_pin(
+        proposal, expected_id=PROFILE.id, expected_sha256=PROFILE_SHA256
+    )
+    return {
+        "document_type": "mapcp_boundary_job_v2",
+        "product_profile": proposal["product_profile"],
+        "product_profile_sha256": proposal["product_profile_sha256"],
+    }
 
 # --- 2. submit (at most one attempt per preparation) --------------------------------------------
 def submit_boundary_job(outputs_root: Path, request: SubmitRequest) -> AcquisitionResult:
@@ -274,7 +303,9 @@ def submit_boundary_job(outputs_root: Path, request: SubmitRequest) -> Acquisiti
         return _failure("submit", ["Response had no usable UUID jobId; outcome unknown."], job_submitted="unknown", summary={"response": safe_body})
     stamp = submitted_at.strftime("%Y%m%dT%H%M%S")
     acquisition = Path(outputs_root).resolve() / f"bacq_{stamp}_{job_id[:8]}"
-    job_doc = {"document_type": "mapcp_boundary_job_v1", "status": "submitted_waiting_for_completion",
+    job_doc = {
+        **_job_profile_fields(prepared),
+        "status": "submitted_waiting_for_completion",
                "submitted_at_utc": submitted_at.isoformat(), "api_version": "LFPS v2",
                "preparation_directory": request.preparation_directory,
                "prepared_request_sha256": prepared["request_hash"],
@@ -294,7 +325,7 @@ def submit_boundary_job(outputs_root: Path, request: SubmitRequest) -> Acquisiti
                                  errors=[f"Job exists but local manifest failed: {_redact(str(exc), email)}. Keep this job ID."])
     return AcquisitionResult(status="submitted_waiting_for_completion", stage="complete", job_submitted=True, job_id=job_id,
                              artifacts={"acquisition_directory": acquisition.name, "job_manifest": "job.json"},
-                             warnings=["Completion is not confirmed. Check status; do not resubmit."])
+                             warnings=[f"Completion is not confirmed. Check status with acquisition_directory={acquisition.name}; do not resubmit."])
 
 
 def record_recovered_job(outputs_root: Path, preparation_directory: str, job_id: str) -> AcquisitionResult:
@@ -307,7 +338,8 @@ def record_recovered_job(outputs_root: Path, preparation_directory: str, job_id:
         acquisition = Path(outputs_root).resolve() / f"bacq_{now.strftime('%Y%m%dT%H%M%S')}_{job_id[:8]}"
         acquisition.mkdir(exist_ok=False)
         _write_json(acquisition / "job.json", {
-            "document_type": "mapcp_boundary_job_v1", "status": "recovered_waiting_for_status_check",
+            **_job_profile_fields(prepared),
+            "status": "recovered_waiting_for_status_check",
             "recovered_at_utc": now.isoformat(), "api_version": "LFPS v2", "preparation_directory": preparation_directory,
             "prepared_request_sha256": prepared["request_hash"], "boundary_filename": prepared["proposal"]["source_boundary_filename"],
             "boundary_sha256": prepared["boundary_hash"], "status_endpoint": STATUS_URL, "submit_endpoint": SUBMIT_URL,
@@ -325,8 +357,25 @@ def record_recovered_job(outputs_root: Path, preparation_directory: str, job_id:
 def _load_job(root: Path, acquisition_directory: str):
     directory = _direct_dir(root, acquisition_directory)
     job = _read_json(_direct_file(directory, "job.json"))
-    if job.get("document_type") != "mapcp_boundary_job_v1" or job.get("status_endpoint") != STATUS_URL:
+    kind = job.get("document_type")
+    if (
+        kind not in {"mapcp_boundary_job_v1", "mapcp_boundary_job_v2"}
+        or job.get("status_endpoint") != STATUS_URL
+    ):
         raise AcquisitionError("Not a recognized boundary acquisition job manifest.")
+
+    if kind == "mapcp_boundary_job_v2":
+        validate_profile_pin(
+            job, expected_id=PROFILE.id, expected_sha256=PROFILE_SHA256
+        )
+    elif (
+        PROFILE.release != "LF2025"
+        or "product_profile" in job
+        or "product_profile_sha256" in job
+    ):
+        raise AcquisitionError(
+            "Legacy acquisition jobs must be unpinned LF2025 records."
+        )
     job_id = job.get("job_id")
     if not isinstance(job_id, str) or not re.fullmatch(JOB_ID_PATTERN, job_id):
         raise AcquisitionError("Job manifest has no valid job ID.")
@@ -514,10 +563,10 @@ def _inspect_raster(tif_path: Path, boundary_path: Path) -> dict:
         if not covers:
             errors.append("Raster extent does not cover the selected boundary extent.")
         result["validation_errors"] = errors
-        if errors or "LF2025_EVT_CONUS" not in descriptions:
+        if errors or PROFILE.band_names[0] not in descriptions:
             result["pixels_inspected"] = False
             return result
-        evt_index = descriptions.index("LF2025_EVT_CONUS") + 1
+        evt_index = descriptions.index(PROFILE.band_names[0]) + 1
         evt = src.read(evt_index)
         inside = geometry_mask([geometry], out_shape=(height, width), transform=src.transform, invert=True, all_touched=False)
         fill = [NODATA_FILL]
@@ -579,8 +628,17 @@ def collect_boundary_bundle(outputs_root: Path, request: CollectRequest) -> Acqu
                 for code, n in inspection["evt_code_counts"]:
                     area = n * inspection["cell_area_m2"]
                     writer.writerow([code, n, area, area / 4046.8564224])
+        if job["document_type"] == "mapcp_boundary_job_v2":
+            profile_fields = {
+                "document_type": "mapcp_boundary_collection_v2",
+                "product_profile": job["product_profile"],
+                "product_profile_sha256": job["product_profile_sha256"],
+            }
+        else:
+            profile_fields = {"document_type": "mapcp_boundary_collection_v1"}
+
         document = {
-            "document_type": "mapcp_boundary_collection_v1",
+            **profile_fields,
             "status": "bundle_collected_requires_gis_review" if not errors else "bundle_collected_validation_review_required",
             "collected_at_utc": datetime.now(timezone.utc).isoformat(), "runtime_seconds": time.perf_counter() - started,
             "job_id": job_id, "preparation_directory": job.get("preparation_directory"),

@@ -18,6 +18,7 @@ from pyproj import CRS, Transformer
 from shapely import union_all
 from shapely.geometry import box
 from shapely.ops import transform as transform_geometry
+from landfire_source_profile import PROFILE, PROFILE_SHA256
 
 METHOD_VERSION = "full_boundary_preparation_v1"
 ACRE_M2 = 4046.8564224
@@ -26,9 +27,9 @@ MAX_BOUNDARY_FEATURES = 10_000
 MAX_BOUNDARY_COORDINATES = 1_000_000
 LFPS_SUBMIT_URL = "https://lfps.usgs.gov/api/job/submit"
 LFPS_STATUS_URL = "https://lfps.usgs.gov/api/job/status"
-PRODUCTS = ["LF2025_EVT", "LF2025_EVC", "LF2025_EVH"]
-RESOLUTION_M = 30.0
-OUTPUT_EPSG = 5070
+PRODUCTS = list(PROFILE.product_ids)
+RESOLUTION_M = float(PROFILE.grid.resolution_m)
+OUTPUT_EPSG = PROFILE.grid.epsg
 
 # Historical prototype limits are reported, not changed or treated as vendor limits.
 EXISTING_SAMPLE_AOI_LIMIT_DEGREES = 0.25
@@ -226,6 +227,7 @@ def prepare_boundary_mapping_request(outputs_root: Path, request: BoundaryPrepar
         summary["storage_requirement_verified"] = False
         summary["project_name"] = request.project_name
         summary["product_profile"] = request.product_profile
+        summary["product_profile_sha256"] = PROFILE_SHA256
         west, south, east, north = summary["download_aoi_wgs84"]
         parameters = {
             "Layer_List": ";".join(PRODUCTS),
@@ -242,12 +244,13 @@ def prepare_boundary_mapping_request(outputs_root: Path, request: BoundaryPrepar
         request_path = run_dir / "boundary_request.json"
         summary_path = run_dir / "boundary_preflight.json"
         notes_path = run_dir / "REVIEW_BEFORE_SUBMISSION.txt"
-        artifacts = {"prepared_request_json": str(request_path), "preflight_json": str(summary_path), "review_notes": str(notes_path)}
+        artifacts = {"preparation_directory": run_dir.name, "prepared_request_json": str(request_path), "preflight_json": str(summary_path), "review_notes": str(notes_path)}
         prepared = {
             "document_type": "mapcp_full_boundary_request_v1",
             "status": "prepared_review_required", "execution_ready": False,
             "method_version": METHOD_VERSION, "created_at_utc": datetime.now(timezone.utc).isoformat(),
             "project_name": request.project_name, "product_profile": request.product_profile,
+            "product_profile_sha256": PROFILE_SHA256,
             "source_boundary_filename": source.name, "source_boundary_sha256": before,
             "analysis_boundary": {"filename": source.name, "sha256": before, "area_crs": "EPSG:5070", "boundary_acres": summary["boundary_acres"]},
             "apiversion": "LFPS v2", "submission_method": "GET",

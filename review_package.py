@@ -1,4 +1,4 @@
-"""Bounded raster and optional existing raw-polygon packaging. No network operations."""
+﻿"""Bounded raster and optional existing raw-polygon packaging. No network operations."""
 import csv
 import hashlib
 import json
@@ -17,7 +17,7 @@ from pathlib import Path
 MAX_BYTES = 100 * 1024 * 1024  # ZIP and storage ceiling; unchanged.
 MAX_SOURCE_BYTES = 192 * 1024 * 1024  # Combined uncompressed source artifacts.
 MAX_METHODS_BYTES = 5 * 1024 * 1024
-MAX_PIXELS = 4_000_000
+MAX_PIXELS = 25_000_000
 ACRE_M2 = 4046.8564224
 _BUILD_LOCK = threading.Lock()
 METHODS_RE = re.compile(r"cmap_[0-9a-f]{8}_v[1-9][0-9]{0,3}_methods\.json")

@@ -40,7 +40,8 @@ def crosswalk(**changes):
               {"evt_code": 7054, "output_code": 1, "output_label": "candidate_P", "candidate_forest_land": True},
               {"evt_code": 7025, "output_code": 2, "output_label": "candidate_PJ", "candidate_forest_land": True},
               {"evt_code": 7146, "output_code": 5, "output_label": "candidate_G", "candidate_forest_land": False},
-              {"evt_code": 7024, "output_code": 8, "output_label": "candidate_UNCERTAIN_PINE_OAK", "candidate_forest_land": None}]}
+              {"evt_code": 7024, "output_code": 8, "output_label": "candidate_UNCERTAIN_PINE_OAK", "candidate_forest_land": None,
+               "official_source_name": "Test Pine-Oak Name", "source_attributes": {"EVT_GP_N": "Test Group", "EVT_LF": "Tree", "EVT_CLASS": "Open tree canopy"}}]}
     cw.update(changes)
     return cw
 
@@ -318,6 +319,40 @@ def create(project, preview_result, **kw):
                                       crosswalk_filename=CW_NAME)
     return bm.create_boundary_mapping(outputs, request, pdata)
 
+def test_resolve_acquisition_boundary_does_not_require_tiff(project):
+    outputs, _, _, tif, boundary = project
+    tif.unlink()
+
+    assert bm.resolve_acquisition_boundary(outputs, ACQ) == boundary.resolve()
+
+
+@pytest.mark.parametrize(
+    "problem, expected_error",
+    [
+        ("missing", "Missing or escaping file"),
+        ("changed", "Boundary changed since collection"),
+        ("outside_outputs", "Missing or escaping file"),
+    ],
+)
+def test_resolve_acquisition_boundary_rejects_bad_boundary(
+    project, problem, expected_error
+):
+    outputs, _, acq, _, boundary = project
+
+    if problem == "missing":
+        boundary.unlink()
+    elif problem == "changed":
+        boundary.write_bytes(boundary.read_bytes() + b"\n")
+    else:
+        outside = outputs.parent / "outside_boundary.geojson"
+        outside.write_bytes(boundary.read_bytes())
+        record = acq / "collection.json"
+        doc = json.loads(record.read_text(encoding="utf-8"))
+        doc["boundary_filename"] = f"../{outside.name}"
+        record.write_text(json.dumps(doc), encoding="utf-8")
+
+    with pytest.raises(bm.MappingError, match=expected_error):
+        bm.resolve_acquisition_boundary(outputs, ACQ)
 
 def test_preview_writes_only_a_small_report(project):
     result = preview(project)
@@ -404,6 +439,10 @@ def test_codebook_matches_stats_and_forest_status(project):
         assert row["output_label"] == s["output_label"]
         assert row["candidate_forest_land"] == {True: "true", False: "false", None: "null"}[s["candidate_forest_land"]]
     assert rows[8]["source_evt_codes"] == "7024" and rows[5]["candidate_forest_land"] == "false"
+    assert set(rows[1]) >= {"evt_name", "evt_group", "evt_lifeform", "evt_class", "cover_type_name"}
+    assert rows[8]["evt_name"] == "Test Pine-Oak Name" and rows[8]["evt_group"] == "Test Group"
+    assert rows[8]["evt_lifeform"] == "Tree" and rows[8]["evt_class"] == "Open tree canopy"
+    assert all(rows[1][k] == "" for k in ("evt_name", "evt_group", "evt_lifeform", "evt_class"))
 
 
 def test_acreage_csvs_keep_outside_and_nodata_separate(project):

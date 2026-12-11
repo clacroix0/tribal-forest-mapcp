@@ -64,3 +64,13 @@ project_data/*
 
 # Local manual backup
 /cover_type_generalizationbackup.py
+# Local run data and scratch notes (never commit)
+/outputs/
+/quarantine_naip_pechanga/
+/combine tiles.txt
+/run MCP server.txt
+
+# Local boundary inputs and run-bound mapping records
+/boundary_intake/
+/project_data/run_crosswalks/
+/project_data/approvals/runbound_*.approval.json

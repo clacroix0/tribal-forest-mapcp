@@ -1,4 +1,4 @@
-from __future__ import annotations
+﻿from __future__ import annotations
 
 import csv
 import hashlib
@@ -18,9 +18,10 @@ from pydantic import BaseModel, ConfigDict, Field
 from pyproj import CRS
 from shapely import union_all
 from shapely.geometry import Polygon, shape, mapping, box
+from raw_run_paths import create_raw_run_directory, register_raw_run
 
 ACRE_M2 = 4046.8564224
-MAX_PIXELS = 4_000_000
+MAX_PIXELS = 25_000_000
 MAX_PATCHES = 200_000
 MAX_RASTER_BYTES = 100_000_000
 MAX_METADATA_BYTES = 5_000_000
@@ -47,11 +48,27 @@ UNIVERSAL_FLAGS = ["overstory_understory_not_modeled", "disturbance_not_evaluate
 class RawPatchRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     methods_filename: str = Field(pattern=rf"^{METHODS_PATTERN}$")
+    project_name: str | None = Field(
+    default=None,
+    min_length=1,
+    max_length=60,
+    pattern=r"^[A-Za-z0-9][A-Za-z0-9 _-]{0,59}$",
+    description=(
+        "Public project label for output naming, e.g. Miccosukee. "
+        "Not a path and does not change the project boundary."
+    ),
+)
 
 class RawPatchResult(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
     status: Literal["complete_review_required", "failed"]
     stage: str
+    raw_run_id: str | None = None
+    output_directory: str | None = None
+    suggested_output_directory: str | None = None
+    review_gdb_status: Literal["not_attempted", "complete", "failed"] = "not_attempted"
+    review_geodatabase: str | None = None
+    review_gdb_errors: list[str] = Field(default_factory=list)
     candidate_polygons_produced: bool = False
     candidate_stands_produced: bool = False
     new_classification_performed: bool = False
@@ -113,6 +130,7 @@ def _codebook(path: Path) -> dict[int, dict]:
                 "candidate_name": row["description"],
                 "forest_land_status": _forest_status(row["candidate_forest_land"]),
                 "class_source_evt_codes": row["source_evt_codes"].strip(),
+                "cover_type_name": (row.get("cover_type_name") or "").strip(),
             }
     if not result:
         raise PatchValidationError("Codebook is empty.")
@@ -205,8 +223,39 @@ def _flags(label, doc) -> str:
     flags.update(APPROVED_LABEL_FLAGS.get(label, []))
     return "|".join(sorted(flags))
 
+_NO_EVT_NAMES = {"evt_name": "", "evt_group": "", "evt_lifeform": "", "evt_class": ""}
+
+def _evt_names(doc: dict) -> dict[int, dict]:
+    folder = Path(__file__).resolve().parent / "project_data" / "run_crosswalks"
+    match = None
+    for candidate in sorted(folder.glob("*.json")):
+        try:
+            cw = json.loads(candidate.read_text(encoding="utf-8-sig"))
+        except (OSError, ValueError):
+            continue
+        if (isinstance(cw, dict) and cw.get("crosswalk_id") == doc["crosswalk_id"]
+                and cw.get("crosswalk_version") == doc["crosswalk_version"]):
+            if match is not None:
+                raise PatchValidationError("More than one saved crosswalk matches the methods file.")
+            match = cw
+    if match is None:
+        return {}
+    found: dict[int, dict[str, set]] = {}
+    for entry in match["entries"]:
+        attrs = entry.get("source_attributes") or {}
+        slot = found.setdefault(int(entry["output_code"]), {"n": set(), "g": set(), "l": set(), "c": set()})
+        for key, value in (("n", entry.get("official_source_name")), ("g", attrs.get("EVT_GP_N")),
+                           ("l", attrs.get("EVT_LF")), ("c", attrs.get("EVT_CLASS"))):
+            if value:
+                slot[key].add(str(value))
+    join = lambda values: "; ".join(sorted(values))
+    return {code: {"evt_name": join(v["n"]), "evt_group": join(v["g"]),
+                   "evt_lifeform": join(v["l"]), "evt_class": join(v["c"])}
+            for code, v in found.items()}
+
 def _build_frame(data, valid, transform, crs, book, doc):
     from rasterio.features import shapes
+    names = _evt_names(doc)
     records = []
     for geom, value in shapes(data, mask=valid, transform=transform, connectivity=4):
         if len(records) >= MAX_PATCHES:
@@ -222,7 +271,7 @@ def _build_frame(data, valid, transform, crs, book, doc):
             raise PatchValidationError("Raw patch area is not an integer number of cells.")
         attr = book[code]
         records.append({
-            "output_code": code, **attr,
+            "output_code": code, **attr, **names.get(code, _NO_EVT_NAMES),
             "cell_count": int(cells), "area_m2": float(polygon.area),
             "area_acres": float(polygon.area / ACRE_M2),
             "review_flags": _flags(attr["output_label"], doc),
@@ -343,11 +392,21 @@ def create_raw_cover_type_patches(outputs_root: Path, request: RawPatchRequest) 
         warnings = list(doc.get("warnings", []))
         if "unmapped_evt" in frame.output_label.tolist():
             warnings.append("Unmapped valid EVT category retained as polygons for review.")
+        if (frame.evt_name == "").any():
+            warnings.append("EVT names were not added for some or all patches: saved crosswalk not found or incomplete.")
         warnings.append("Review flags and class_source_evt_codes are class-level associations, not measured per-patch source evidence.")
         stage = "write_outputs"
-        stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S")
-        run_dir = root / f"rawpatch_{prefix.removeprefix('cmap_')}_{stamp}_{uuid.uuid4().hex[:6]}"
-        run_dir.mkdir(exist_ok=False)
+        now = datetime.now(timezone.utc)
+        stamp = now.strftime("%Y%m%dT%H%M%S")
+        raw_run_id = f"rawpatch_{prefix.removeprefix('cmap_')}_{stamp}_{uuid.uuid4().hex[:6]}"
+        project_label = "_".join(request.project_name.split()) if request.project_name else None
+        suggested_output_directory = (
+            f"{project_label}_Raw_Polygons_{now:%Y-%m-%d_%H%MZ}"
+            if project_label else None
+        )
+        run_dir = create_raw_run_directory(
+            root, raw_run_id, suggested_output_directory
+        )
         gpkg = run_dir / "raw_cover_type_patches.gpkg"
         summary_path = run_dir / "raw_patch_acreage.csv"
         qc_path = run_dir / "raw_patch_qc.json"
@@ -373,6 +432,10 @@ def create_raw_cover_type_patches(outputs_root: Path, request: RawPatchRequest) 
         report = {"document_type": "candidate_cover_type_raw_patch_qc", "status": "complete_review_required",
                   "created_at_utc": datetime.now(timezone.utc).isoformat(), "runtime_seconds": time.perf_counter()-started,
                   "candidate_polygons_produced": True, "candidate_stands_produced": False,
+                  "raw_run_id": raw_run_id,
+                  "project_name": request.project_name,
+                  "output_directory": run_dir.name,
+                  "suggested_output_directory": suggested_output_directory,
                   "new_classification_performed": False, "connectivity": 4, "smoothing": False,
                   "small_patch_removal": False, "minimum_mapping_unit_applied": False,
                   "patch_count": len(frame), "arcgis_pro_review_performed": False,
@@ -397,10 +460,22 @@ def create_raw_cover_type_patches(outputs_root: Path, request: RawPatchRequest) 
             "Do not treat patches as stands. No smoothing, removal or 1-hectare generalization occurred.\n"
             "NoData is excluded from candidate polygons and separately accounted for in raw_patch_qc.json.\n"
             "Record your ArcGIS Pro review separately; this script does not perform it.\n", encoding="utf-8")
+
         with qc_path.open("x", encoding="utf-8") as stream:
             json.dump(report, stream, indent=2, allow_nan=False)
-        return RawPatchResult(status="complete_review_required", stage="complete", candidate_polygons_produced=True,
-                              patch_count=len(frame), warnings=warnings, artifacts=artifacts, qc=qc)
+        register_raw_run(root, raw_run_id, run_dir.name)
+        return RawPatchResult(
+            status="complete_review_required",
+            stage="complete",
+            candidate_polygons_produced=True,
+            raw_run_id=raw_run_id,
+            output_directory=run_dir.name,
+            suggested_output_directory=suggested_output_directory,
+            patch_count=len(frame),
+            warnings=warnings,
+            artifacts=artifacts,
+            qc=qc,
+        )
     except Exception as exc:
         errors = [f"{type(exc).__name__}: {exc}"]
         artifacts = {}

@@ -19,6 +19,7 @@ from pandas.api.types import is_numeric_dtype
 from pydantic import BaseModel, ConfigDict, Field
 from pyproj import CRS
 from shapely import union_all
+from raw_run_paths import RAW_RUN_ID, resolve_raw_run
 
 METHOD_VERSION = "anchor_inclusions_v1"
 LAYER = "candidate_cover_type_generalized"
@@ -386,11 +387,23 @@ def create_generalized_cover_type_patches(outputs_root: Path, request: Generaliz
     run_dir = None
     try:
         root = Path(outputs_root).resolve()
-        raw_dir = (root / request.raw_run_directory).resolve()
-        if raw_dir.parent != root or not raw_dir.is_dir():
-            raise GeneralizationValidationError("Raw run must be a direct controlled outputs subfolder.")
+        if RAW_RUN_ID.fullmatch(request.raw_run_directory):
+            try:
+                raw_dir = resolve_raw_run(root, request.raw_run_directory)
+            except (OSError, ValueError) as exc:
+                raise GeneralizationValidationError(str(exc)) from None
+        else:
+            folder = root / request.raw_run_directory
+            raw_dir = folder.resolve()
+            if folder.is_symlink() or raw_dir != folder or not raw_dir.is_dir():
+                raise GeneralizationValidationError(
+                    "Raw run must be a direct controlled outputs subfolder."
+                )
+
         if (raw_dir / "FAILED_DO_NOT_USE.json").exists():
-            raise GeneralizationValidationError("Raw run is marked failed.")
+            raise GeneralizationValidationError(
+                "Raw run is marked failed; do not use it."
+            )
         qc_path = _controlled_file(raw_dir, "raw_patch_qc.json", MAX_METADATA_BYTES)
         gpkg = _controlled_file(raw_dir, "raw_cover_type_patches.gpkg", MAX_GPKG_BYTES)
         report = json.loads(qc_path.read_text(encoding="utf-8-sig"))

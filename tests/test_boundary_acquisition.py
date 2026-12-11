@@ -112,6 +112,15 @@ def test_any_valid_email_domain_accepted(tmp_path, monkeypatch):
     Net(monkeypatch, ok_submit)
     assert ba.submit_boundary_job(tmp_path, submit_request(name, token, "person@tribe.example.org")).job_submitted is True
 
+def test_submit_result_names_acquisition_directory(tmp_path, monkeypatch):
+    name, _, _, token = make_prep(tmp_path)
+    Net(monkeypatch, ok_submit)
+    result = ba.submit_boundary_job(tmp_path, submit_request(name, token))
+    directory = result.artifacts["acquisition_directory"]
+    ba.StatusRequest(acquisition_directory=directory)
+    assert (tmp_path / directory / "job.json").is_file()
+    assert directory in result.warnings[0]
+
 
 def test_changed_boundary_blocks(tmp_path, monkeypatch):
     name, _, boundary, token = make_prep(tmp_path)
@@ -227,6 +236,39 @@ def test_recover_job_without_network(tmp_path, monkeypatch):
     assert result.status == "recovered_manifest_written"
     assert ba.record_recovered_job(tmp_path, name, "nope").status == "failed"
 
+def test_recovery_preserves_prepared_profile_pin(tmp_path, monkeypatch):
+    from boundary_mapping_preflight import (
+        BoundaryPreparationRequest,
+        prepare_boundary_mapping_request,
+    )
+    from landfire_source_profile import PROFILE, PROFILE_SHA256
+
+    _, _, boundary, _ = make_prep(tmp_path)
+    prepared = prepare_boundary_mapping_request(
+        tmp_path, BoundaryPreparationRequest(boundary_filename=boundary.name)
+    )
+    assert prepared.status == "prepared_review_required", prepared.errors
+
+    request_path = Path(prepared.artifacts["prepared_request_json"])
+    proposal = json.loads(request_path.read_text(encoding="utf-8-sig"))
+    assert proposal["product_profile"] == PROFILE.id
+    assert proposal["product_profile_sha256"] == PROFILE_SHA256
+
+    def forbid_network(*args, **kwargs):
+        pytest.fail("Job recovery must not make a network request")
+
+    monkeypatch.setattr(ba, "_client", forbid_network)
+
+    result = ba.record_recovered_job(tmp_path, request_path.parent.name, JOB)
+    assert result.status == "recovered_manifest_written", result.errors
+
+    job_path = tmp_path / result.artifacts["acquisition_directory"] / "job.json"
+    job = json.loads(job_path.read_text(encoding="utf-8-sig"))
+    assert job["job_id"] == JOB
+    assert job["document_type"] == "mapcp_boundary_job_v2"
+    assert job["product_profile"] == proposal["product_profile"]
+    assert job["product_profile_sha256"] == proposal["product_profile_sha256"]
+
 
 # ---- status ----------------------------------------------------------------------------------
 def submitted(tmp_path, monkeypatch):
@@ -328,6 +370,38 @@ def test_successful_collection(tmp_path, monkeypatch):
     assert not (directory / "bundle.part").exists() and not (directory / "extract_staging").exists()
     assert str(net.requests[0].url) == OUTPUT_URL
 
+def test_collection_preserves_job_profile_pin(tmp_path, monkeypatch):
+    from landfire_source_profile import PROFILE, PROFILE_SHA256
+
+    acq, status_file, _ = completed(tmp_path, monkeypatch)
+    directory = tmp_path / acq
+
+    # Give the collection step an explicitly pinned job.
+    job_path = directory / "job.json"
+    job = json.loads(job_path.read_text(encoding="utf-8-sig"))
+    job.update(
+        document_type="mapcp_boundary_job_v2",
+        product_profile=PROFILE.id,
+        product_profile_sha256=PROFILE_SHA256,
+    )
+    job_path.write_text(json.dumps(job), encoding="utf-8")
+
+    Net(monkeypatch, lambda r: httpx.Response(200, content=make_zip()))
+    monkeypatch.setattr(
+        ba, "_inspect_raster", lambda tif, boundary: dict(GOOD_INSPECTION)
+    )
+
+    result = collect(tmp_path, acq, status_file)
+    assert result.status == "bundle_collected_requires_gis_review", result.errors
+    assert result.usable_for_mapping
+
+    # Read what the collection writer produced; do not modify it.
+    manifest = json.loads(
+        (directory / "collection.json").read_text(encoding="utf-8")
+    )
+    assert manifest["document_type"] == "mapcp_boundary_collection_v2"
+    assert manifest["product_profile"] == job["product_profile"]
+    assert manifest["product_profile_sha256"] == job["product_profile_sha256"]
 
 def test_second_collection_refused_without_network(tmp_path, monkeypatch):
     acq, status_file, _ = completed(tmp_path, monkeypatch)
@@ -561,3 +635,38 @@ def test_real_raster_wrong_band_order_flagged(tmp_path):
     boundary_file(tmp_path / "b.geojson")
     result = ba._inspect_raster(tmp_path / "t.tif", tmp_path / "b.geojson")
     assert any("Band descriptions" in e for e in result["validation_errors"]) and result["pixels_inspected"] is False
+
+def test_submission_preserves_prepared_profile_pin(tmp_path, monkeypatch):
+    from boundary_mapping_preflight import (
+        BoundaryPreparationRequest,
+        prepare_boundary_mapping_request,
+    )
+    from landfire_source_profile import PROFILE, PROFILE_SHA256
+
+    _, _, boundary, _ = make_prep(tmp_path)
+    prepared = prepare_boundary_mapping_request(
+        tmp_path, BoundaryPreparationRequest(boundary_filename=boundary.name)
+    )
+    assert prepared.status == "prepared_review_required", prepared.errors
+
+    request_path = Path(prepared.artifacts["prepared_request_json"])
+    proposal = json.loads(request_path.read_text(encoding="utf-8-sig"))
+    assert proposal["product_profile"] == PROFILE.id
+    assert proposal["product_profile_sha256"] == PROFILE_SHA256
+
+    name = request_path.parent.name
+    preview = ba.preview_boundary_submission(tmp_path, name)
+    assert preview.status == "preview_requires_user_approval", preview.errors
+
+    net = Net(monkeypatch, ok_submit)
+    result = ba.submit_boundary_job(
+        tmp_path, submit_request(name, preview.summary["approval_token"])
+    )
+    assert result.status == "submitted_waiting_for_completion", result.errors
+    assert len(net.requests) == 1
+
+    job_path = tmp_path / result.artifacts["acquisition_directory"] / "job.json"
+    job = json.loads(job_path.read_text(encoding="utf-8-sig"))
+    assert job["document_type"] == "mapcp_boundary_job_v2"
+    assert job["product_profile"] == proposal["product_profile"]
+    assert job["product_profile_sha256"] == proposal["product_profile_sha256"]

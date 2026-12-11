@@ -14,12 +14,13 @@ from typing import Literal
 import geopandas as gpd
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
+from landfire_source_profile import PROFILE, PROFILE_SHA256, validate_profile_pin
 
 ACRE_M2 = 4046.8564224
 NODATA = -9999
 FL_TRUE, FL_FALSE, FL_UNKNOWN = 1, 0, 2
-OUTPUT_EPSG = 5070
-EXPECTED_BANDS = ["LF2025_EVT_CONUS", "LF2025_EVC_CONUS", "LF2025_EVH_CONUS"]
+OUTPUT_EPSG = PROFILE.grid.epsg
+EXPECTED_BANDS = list(PROFILE.band_names)
 MAX_JSON_BYTES = 5_000_000
 MAX_PIXELS = 25_000_000
 CROSSWALK_REQUIRED = {"crosswalk_id", "crosswalk_version", "cover_scheme_id", "cover_scheme_version", "entries",
@@ -298,22 +299,73 @@ def _write_and_verify_rasters(paths: dict, out: np.ndarray, fl: np.ndarray, info
 
 
 # --- orchestration ----------------------------------------------------------------------------------------
-def _load_collection(root: Path, acquisition_directory: str):
+def _load_collection_record(root: Path, acquisition_directory: str) -> tuple[Path, dict]:
     directory = _direct_dir(root, acquisition_directory)
     doc = _read_json(_direct_file(directory, "collection.json"))
-    if doc.get("document_type") != "mapcp_boundary_collection_v1" or doc.get("usable_for_mapping") is not True:
-        raise MappingError("Collection is missing, failed validation, or not marked usable for mapping.")
+    kind = doc.get("document_type")
+    if (
+        kind not in {"mapcp_boundary_collection_v1", "mapcp_boundary_collection_v2"}
+        or doc.get("usable_for_mapping") is not True
+    ):
+        raise MappingError(
+            "Collection is missing, failed validation, or not marked usable for mapping."
+        )
+
+    if kind == "mapcp_boundary_collection_v2":
+        try:
+            validate_profile_pin(
+                doc, expected_id=PROFILE.id, expected_sha256=PROFILE_SHA256
+            )
+        except ValueError as exc:
+            raise MappingError(str(exc)) from exc
+    elif (
+        PROFILE.release != "LF2025"
+        or "product_profile" in doc
+        or "product_profile_sha256" in doc
+    ):
+        raise MappingError(
+            "Legacy collections must be unpinned LF2025 records."
+        )
     if doc.get("classification_performed") is not False:
         raise MappingError("Unexpected collection state.")
+    return directory, doc
+
+
+def _resolve_collection_boundary(root: Path, doc: dict) -> Path:
+    boundary = _direct_file(Path(root).resolve(), doc["boundary_filename"])
+    if _digest(boundary) != doc["boundary_sha256"]:
+        raise MappingError("Boundary changed since collection.")
+    return boundary
+
+
+def resolve_acquisition_boundary(root: Path, acquisition_directory: str) -> Path:
+    """Resolve and checksum the recorded boundary without reading the source TIFF."""
+    _, doc = _load_collection_record(root, acquisition_directory)
+    return _resolve_collection_boundary(root, doc)
+
+def _changed_geotiff_message(tif: Path) -> str:
+    found = [s for s in (".aux.xml", ".ovr") if Path(str(tif) + s).exists()]
+    message = (
+        "GeoTIFF changed since collection. This run cannot be used for mapping. "
+        "Do not open rasters in a run's extract folder in ArcGIS Pro; use a copy. "
+        "Collect again for the same approved boundary."
+    )
+    if found:
+        message += (
+            " Sidecar files (" + ", ".join(found) + ") were found next to the raster, "
+            "which suggests a GIS tool added pyramids or statistics."
+        )
+    return message
+
+def _load_collection(root: Path, acquisition_directory: str):
+    directory, doc = _load_collection_record(root, acquisition_directory)
     member = doc["extract"]["geotiff_member"]
     tif = (directory / "extract" / member).resolve()
     if (directory / "extract").resolve() not in tif.parents or not tif.is_file():
         raise MappingError("GeoTIFF path escapes or is missing.")
     if _digest(tif) != doc["extract"]["geotiff_sha256"]:
-        raise MappingError("GeoTIFF changed since collection.")
-    boundary = _direct_file(Path(root).resolve(), doc["boundary_filename"])
-    if _digest(boundary) != doc["boundary_sha256"]:
-        raise MappingError("Boundary changed since collection.")
+        raise MappingError(_changed_geotiff_message(tif))
+    boundary = _resolve_collection_boundary(root, doc)
     return directory, doc, tif, boundary
 
 
@@ -433,12 +485,23 @@ def create_boundary_mapping(outputs_root: Path, request: CreateMappingRequest, p
         _write_and_verify_rasters({"cover_type_tif": parts["cover_type_tif"], "forest_land_tif": parts["forest_land_tif"]}, r["out"], r["fl"], info, tags)
         written += [parts["cover_type_tif"], parts["forest_land_tif"]]
         tri = {True: "true", False: "false", None: "null"}
+        evt_names = {}
+        for entry in cw.get("entries", []):
+            attrs = entry.get("source_attributes") or {}
+            slot = evt_names.setdefault(int(entry["output_code"]), (set(), set(), set(), set()))
+            for i, value in enumerate((entry.get("official_source_name"), attrs.get("EVT_GP_N"),
+                                       attrs.get("EVT_LF"), attrs.get("EVT_CLASS"))):
+                if value:
+                    slot[i].add(str(value))
+        evt_names = {k: tuple("; ".join(sorted(s)) for s in v) for k, v in evt_names.items()}
         with parts["codebook_csv"].open("x", encoding="utf-8-sig", newline="") as stream:
             w = csv.writer(stream, lineterminator="\n")
-            w.writerow(["output_code", "output_label", "candidate_forest_land", "description", "source_evt_codes"])
+            w.writerow(["output_code", "output_label", "candidate_forest_land", "description", "source_evt_codes", "evt_name", "evt_group", "evt_lifeform", "evt_class", "cover_type_name"])
             for row in cw["output_code_table"]:
                 w.writerow([row["output_code"], row["output_label"], tri[row.get("candidate_forest_land")], row.get("description", ""),
-                            ";".join(str(c) for c in sorted(source_codes.get(row["output_code"], [])))])
+                            ";".join(str(c) for c in sorted(source_codes.get(row["output_code"], []))),
+                            *evt_names.get(row["output_code"], ("", "", "", "")),
+                            row.get("reviewed_label", "")])
         written.append(parts["codebook_csv"])
         with parts["cover_type_acreage_csv"].open("x", encoding="utf-8-sig", newline="") as stream:
             w = csv.writer(stream, lineterminator="\n")

@@ -83,6 +83,7 @@ def test_actual_context_package_and_simulated_renewal(tmp_path):
 def test_boundary_damage_rejected_and_stage_cleaned(tmp_path, damage):
     _, _, boundary, run = prepare(tmp_path)
     original = boundary.read_bytes()
+
     if damage == "changed":
         boundary.write_bytes(original + b" ")
     elif damage == "missing":
@@ -91,13 +92,18 @@ def test_boundary_damage_rejected_and_stage_cleaned(tmp_path, damage):
         target = tmp_path / "real_boundary.geojson"
         target.write_bytes(original)
         boundary.unlink()
-        boundary.symlink_to(target)
+        try:
+            boundary.symlink_to(target)
+        except OSError as exc:
+            if getattr(exc, "winerror", None) == 1314:
+                pytest.skip("Windows does not grant symlink creation privilege.")
+            raise
+
     with pytest.raises(rp.ExportError):
         rp.build_review_package(
             tmp_path, fixtures.NAME, raw_run_directory=run
         )
     assert list((tmp_path / "review_packages").iterdir()) == []
-
 
 def test_boundary_counts_toward_combined_source_budget(tmp_path, monkeypatch):
     names, _, _, run = prepare(tmp_path)

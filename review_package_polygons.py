@@ -3,6 +3,7 @@ import math
 import re
 from pathlib import Path
 
+from raw_run_paths import resolve_raw_run
 from review_package import (ExportError, MAX_SOURCE_BYTES, MAX_METHODS_BYTES, _copy_regular,
                             _rows, read_json_bytes, require, sha256_file)
 
@@ -14,11 +15,21 @@ POLYGON_SCOPE = "preliminary_raster_and_raw_polygon_review"
 def snapshot_raw_patches(root, stage, run_name, used):
     require(type(run_name) is str and RAW_RUN_RE.fullmatch(run_name),
             "invalid_input", "Use the exact returned rawpatch run folder name, never a path.")
-    folder = root / run_name
-    require(not folder.is_symlink() and folder.is_dir() and folder.resolve().parent == root,
-            "unsafe_directory", "Raw-patch run must be a real directory directly inside outputs.")
+    try:
+        folder = resolve_raw_run(root, run_name)
+    except (OSError, ValueError) as exc:
+        raise ExportError("unsafe_directory", str(exc)) from None
     require(not (folder / "FAILED_DO_NOT_USE.json").exists(),
             "incomplete_polygons", "Failed polygon runs cannot be exported.")
+    if folder.name != run_name:
+        qc_path = folder / "raw_patch_qc.json"
+        require(not qc_path.is_symlink() and qc_path.is_file()
+                and qc_path.stat().st_size <= MAX_METHODS_BYTES,
+                "missing_polygon_artifact", "Named raw run is missing readable QC.")
+        identity = read_json_bytes(qc_path.read_bytes())
+        require(identity.get("raw_run_id") == run_name
+                and identity.get("output_directory") == folder.name,
+                "polygon_identity_mismatch", "Named folder QC does not match the requested raw run.")
     try:
         remaining = sum((folder / name).lstat().st_size for name in POLYGON_NAMES)
     except OSError:
@@ -37,6 +48,8 @@ def snapshot_raw_patches(root, stage, run_name, used):
 
 def validate_raw_patches(stage, names, methods, run_name):
     report = read_json_bytes((stage / "raw_patch_qc.json").read_bytes())
+    require("raw_run_id" not in report or report["raw_run_id"] == run_name,
+            "polygon_identity_mismatch", "Copied polygon QC identifies a different run.")
     require(report.get("document_type") == "candidate_cover_type_raw_patch_qc" and
             report.get("status") == "complete_review_required" and
             report.get("candidate_polygons_produced") is True,

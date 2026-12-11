@@ -213,3 +213,40 @@ def test_escaping_symlink_rejected(tmp_path):
         pytest.skip("Symlink creation unavailable")
     result = prep.prepare_boundary_mapping_request(root,prep.BoundaryPreparationRequest(boundary_filename="linked.geojson"))
     assert result.status == "failed"
+
+def test_unapproved_source_profile_release_is_rejected(tmp_path):
+    import landfire_source_profile as source
+
+    name = f"{source.PROFILE_ID}.json"
+    document = json.loads(
+        (ROOT / "project_data" / "source_profiles" / name).read_text(encoding="utf-8")
+    )
+    document["release"] = "LF2026"
+    (tmp_path / name).write_text(json.dumps(document), encoding="utf-8")
+
+    with pytest.raises(ValueError, match="only the LF2025 CONUS profile"):
+        source._load_profile(tmp_path)
+
+def test_submission_preview_rejects_changed_source_profile(tmp_path, monkeypatch):
+    import boundary_acquisition as acquisition
+    from landfire_source_profile import PROFILE, PROFILE_SHA256
+
+    source = write_boundary(tmp_path)
+    result = prep.prepare_boundary_mapping_request(
+        tmp_path, prep.BoundaryPreparationRequest(boundary_filename=source.name)
+    )
+    assert result.status == "prepared_review_required", result.errors
+
+    request_path = Path(result.artifacts["prepared_request_json"])
+    document = json.loads(request_path.read_text(encoding="utf-8"))
+    assert document["product_profile"] == PROFILE.id
+    assert document["product_profile_sha256"] == PROFILE_SHA256
+
+    before = acquisition.preview_boundary_submission(tmp_path, request_path.parent.name)
+    assert before.status == "preview_requires_user_approval", before.errors
+
+    monkeypatch.setattr(acquisition, "PROFILE_SHA256", "0" * 64)
+    after = acquisition.preview_boundary_submission(tmp_path, request_path.parent.name)
+    assert after.status == "failed"
+    assert any("saved LANDFIRE profile does not match" in error for error in after.errors)
+    assert not (request_path.parent / "submission_lock.json").exists()

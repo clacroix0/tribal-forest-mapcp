@@ -14,9 +14,10 @@ import boundary_mapping as bm
 from source_configuration import build_source_configuration
 from crosswalk_proposal import ProposalRequest, build_crosswalk_proposal
 from crosswalk_review import build_crosswalk_review
+from landfire_source_profile import PROFILE
 
-REFERENCE_URL = "https://www.landfire.gov/sites/default/files/CSV/LF2025/LF2025_EVT.csv"
-REFERENCE_SHA256 = "5ccc130b250dbe709340afb2cc02ecdb3c4c374e2dba19cec91e2c2713e4963d"
+REFERENCE_URL = PROFILE.evt_reference.source_url
+REFERENCE_SHA256 = PROFILE.evt_reference.sha256
 MAX_REVIEW_CODES = 200
 MAX_RESULT_BYTES = 4_000_000
 
@@ -33,9 +34,9 @@ def _require(condition, message):
 
 
 def _reference(project_data_root):
-    directory = (Path(project_data_root) / "reference_data" / "landfire" / "lf2025_pinned_5ccc130b").resolve()
-    csv_path = bm._direct_file(directory, "LF2025_EVT.csv")
-    provenance_path = bm._direct_file(directory, "LF2025_EVT.source.json")
+    directory = (Path(project_data_root) / PROFILE.evt_reference.directory).resolve()
+    csv_path = bm._direct_file(directory, PROFILE.evt_reference.csv)
+    provenance_path = bm._direct_file(directory, PROFILE.evt_reference.provenance)
     data = csv_path.read_bytes()
     digest = hashlib.sha256(data).hexdigest()
     _require(digest == REFERENCE_SHA256, "Pinned reference checksum mismatch.")
@@ -75,7 +76,7 @@ def review_source_configuration(outputs_root, project_data_root, request: Source
                  "Draft review supports 1 to 200 observed codes; no subset was substituted.")
         observed = [int(value) for value in values]
         csv_bytes = _reference(project_data_root)
-        profile = {"product": "EVT", "version": "LF2025", "region": "CONUS"}
+        profile = {"product": "EVT", "version": PROFILE.release, "region": PROFILE.region}
         source = build_source_configuration(
             csv_bytes, observed,
             raster_profile=profile,

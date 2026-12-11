@@ -11,6 +11,7 @@ from pathlib import Path
 
 import httpx
 from pydantic import BaseModel, ConfigDict, Field
+from landfire_source_profile import PROFILE
 
 URLS = {
     "health": "https://lfps.usgs.gov/api/healthCheck",
@@ -148,7 +149,7 @@ def inspect_boundary_service_contract(outputs_root: Path, request: ContractInspe
         raise ContractInspectionError("Boundary changed since preparation.")
     request_hash = _digest(request_path)
     products = proposal.get("products")
-    if products != ["LF2025_EVT","LF2025_EVC","LF2025_EVH"]:
+    if products != list(PROFILE.product_ids):
         raise ContractInspectionError("Inspection supports the current selected LF2025 CONUS profile only.")
     evidence = {"document_type":"mapcp_boundary_service_contract_inspection_v1",
                 "created_at_utc":datetime.now(timezone.utc).isoformat(),

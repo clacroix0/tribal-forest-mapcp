@@ -14,12 +14,13 @@ from typing import Literal
 import geopandas as gpd
 import numpy as np
 from pydantic import BaseModel, ConfigDict, Field
+from landfire_source_profile import PROFILE, PROFILE_SHA256, validate_profile_pin
 
 ACRE_M2 = 4046.8564224
 NODATA = -9999
 FL_TRUE, FL_FALSE, FL_UNKNOWN = 1, 0, 2
-OUTPUT_EPSG = 5070
-EXPECTED_BANDS = ["LF2025_EVT_CONUS", "LF2025_EVC_CONUS", "LF2025_EVH_CONUS"]
+OUTPUT_EPSG = PROFILE.grid.epsg
+EXPECTED_BANDS = list(PROFILE.band_names)
 MAX_JSON_BYTES = 5_000_000
 MAX_PIXELS = 25_000_000
 CROSSWALK_REQUIRED = {"crosswalk_id", "crosswalk_version", "cover_scheme_id", "cover_scheme_version", "entries",
@@ -301,12 +302,29 @@ def _write_and_verify_rasters(paths: dict, out: np.ndarray, fl: np.ndarray, info
 def _load_collection_record(root: Path, acquisition_directory: str) -> tuple[Path, dict]:
     directory = _direct_dir(root, acquisition_directory)
     doc = _read_json(_direct_file(directory, "collection.json"))
+    kind = doc.get("document_type")
     if (
-        doc.get("document_type") != "mapcp_boundary_collection_v1"
+        kind not in {"mapcp_boundary_collection_v1", "mapcp_boundary_collection_v2"}
         or doc.get("usable_for_mapping") is not True
     ):
         raise MappingError(
             "Collection is missing, failed validation, or not marked usable for mapping."
+        )
+
+    if kind == "mapcp_boundary_collection_v2":
+        try:
+            validate_profile_pin(
+                doc, expected_id=PROFILE.id, expected_sha256=PROFILE_SHA256
+            )
+        except ValueError as exc:
+            raise MappingError(str(exc)) from exc
+    elif (
+        PROFILE.release != "LF2025"
+        or "product_profile" in doc
+        or "product_profile_sha256" in doc
+    ):
+        raise MappingError(
+            "Legacy collections must be unpinned LF2025 records."
         )
     if doc.get("classification_performed") is not False:
         raise MappingError("Unexpected collection state.")

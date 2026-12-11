@@ -1,0 +1,16 @@
+{
+  "schema_version": 1,
+  "id": "lf2025_evt_evc_evh_conus",
+  "release": "LF2025",
+  "region": "CONUS",
+  "product_ids": ["LF2025_EVT", "LF2025_EVC", "LF2025_EVH"],
+  "band_names": ["LF2025_EVT_CONUS", "LF2025_EVC_CONUS", "LF2025_EVH_CONUS"],
+  "grid": {"epsg": 5070, "resolution_m": 30, "nodata": -9999},
+  "evt_reference": {
+    "directory": "reference_data/landfire/lf2025_pinned_5ccc130b",
+    "csv": "LF2025_EVT.csv",
+    "provenance": "LF2025_EVT.source.json",
+    "source_url": "https://www.landfire.gov/sites/default/files/CSV/LF2025/LF2025_EVT.csv",
+    "sha256": "5ccc130b250dbe709340afb2cc02ecdb3c4c374e2dba19cec91e2c2713e4963d"
+  }
+}

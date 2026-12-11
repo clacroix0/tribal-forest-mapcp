@@ -69,3 +69,8 @@ project_data/*
 /quarantine_naip_pechanga/
 /combine tiles.txt
 /run MCP server.txt
+
+# Local boundary inputs and run-bound mapping records
+/boundary_intake/
+/project_data/run_crosswalks/
+/project_data/approvals/runbound_*.approval.json

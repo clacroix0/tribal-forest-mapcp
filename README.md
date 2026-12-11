@@ -2,273 +2,233 @@
 
 Replacing the blank map—not the forester.
 
-Tribal Forest MapCP is a 2026 GSA MCP Hackathon prototype that helps understaffed Tribal and Bureau of Indian Affairs (BIA) forestry programs prepare preliminary maps from public government data for inventory planning and Forest Management Plan development.
+Tribal Forest MapCP helps Tribal and Bureau of Indian Affairs (BIA) foresters use public government data to create starting maps for inventory planning and Forest Management Plans. Candidate forest cover type is the primary product; candidate forest land is a required companion. Both are preliminary layers for professional review in ArcGIS Pro.
 
-Candidate forest cover-type mapping is the central purpose. Candidate forest-land mapping is a required companion, not a substitute. The intended deliverable covers an explicitly approved analysis boundary and includes both candidate rasters, raw cover-type polygons, acreage summaries, review flags, quality control (QC), provenance, and an ArcGIS Pro-compatible review package.
-
-These products are for professional review. They are not field inventory, final stands, approved management classes, or evidence of Tribal approval.
+**Status: Under active development and testing for operational use.** A full-boundary workflow has been run through ArcGIS Pro review. That does not verify every workflow, checkout, or delivery route. MapCP runs locally; public-data searches, submissions, downloads, and hosted package delivery require network access.
 
 ## Start here
 
-- [See what was demonstrated](#demonstrated-results-and-current-limits): a polygon-inclusive sample opened in ArcGIS Pro, a separate Mescalero polygon rehearsal, and local integration tests.
-- [Run the MCP server locally](#run-the-mcp-server-locally): verify startup and discover tools without a hosted account.
-- [Browse the tool guide](#tool-guide): see how the 26 locally discovered tools fit into the forestry workflow.
-- [Review the evaluation](#evaluation-tests-and-reproducibility): see what the software tests, GIS checks, and hosted-agent observations each establish.
-- [Check the remaining work](#remaining-submission-work): see what has not yet been demonstrated, including the full-boundary Pechanga workflow.
+1. [Connect the local server](#connect-the-local-server).
+2. [Use the tool guide and save the run references](#tool-guide).
+3. [Review the delivered maps in ArcGIS Pro](#review-the-delivered-maps-in-arcgis-pro).
 
-## ArcGIS Pro preview
+## Connect the local server
 
-![ArcGIS Pro screenshot of Mescalero pilot candidate cover-type patches, with the class legend and polygon attribute table visible](docs/images/mescalero-arcgis-pro-preview.png)
+Use an approved project Python environment with the repository dependencies installed. In an approved MCP client, choose the `stdio` transport. Set the command to the absolute path to the project's Python executable and the argument to the absolute path to `server.py`. Set the working directory to the repository root if the client exposes that setting. Let the client start the server; do not start a second copy first.
 
-*Mescalero pilot preview: raw candidate cover-type patches and their
-attributes shown in ArcGIS Pro. The patches are preliminary review units, 
-not stands or field-verified cover types.*
+A hosted server is not required for local discovery. Individual tools can require approved network access, configured storage, or other controls.
 
-## Run the MCP server locally
+### Windows quickstart
 
-The quickest reviewer check is `check_mcp_stdio.py`. It launches `server.py` as a child process with the same Python interpreter, connects over standard input and output (stdio), lists the registered tools, and exits. It does not invoke tools. No Code Engine deployment, Orchestrate agent, Node.js, browser, or forestry acquisition is required for this check.
+Use Windows PowerShell and approved software and package sources. Run commands one at a time. If a command fails, stop and keep the exact error. You need Git and an approved Python installation for setup. An editor is optional. Node.js is needed only for MCP Inspector.
 
-### 1. Set up the project environment
+#### 1\. Open your checkout
 
-Run from the root of your cloned repository. The example uses Bash on Linux and Python 3.12. Use an approved interpreter and install dependencies only in a project virtual environment. Do not replace system Python or copy a virtual environment from another machine.
+If you already have a checkout, open PowerShell in that folder. Otherwise, if downloading the repository is approved, run:
 
-```bash
-test -f requirements.txt &&
-test -f server.py &&
-test -f check_mcp_stdio.py &&
-git rev-parse --short HEAD &&
-python3.12 --version &&
-test ! -e .venv-mapcp &&
-python3.12 -m venv .venv-mapcp &&
-./.venv-mapcp/bin/python -m pip install -r requirements.txt
+Set-Location $HOME
+git clone https://github.com/clacroix0/tribal-forest-mapcp.git
+Set-Location "$HOME\\tribal-forest-mapcp"
+
+From the repository root, confirm your branch and commit. Leave existing local changes in place.
+
+```powershell
+git status --short --branch
+git rev-parse --short HEAD
 ```
 
-The `&&` chain stops at the first failure. If `.venv-mapcp` already exists and is your verified MapCP environment, skip creation and installation and go to Step 2. If Python 3.12 is unavailable, use an approved interpreter setup rather than accepting a system package installation prompt.
+#### 2\. Set up the Python environment
 
-`requirements.txt` specifies minimum versions, not a lockfile. GIS dependencies may need platform-specific support. If setup fails, record the interpreter version, installed package versions if available, and the exact error. Keep virtual environments out of Git.
+Run `python --version` and confirm it is the approved interpreter you intend to use. If `python` is not on PATH, use the full path to the approved `python.exe` instead. If `.venv-mapcp` does not already exist, create it:
 
-### 2. Discover the tools
-
-```bash
-./.venv-mapcp/bin/python check_mcp_stdio.py
+```powershell
+python -m venv .venv-mapcp
 ```
 
-The November 18 local runs reported:
+If `.venv-mapcp` already exists, use it only if it is the intended environment created on this computer. Do not copy a virtual environment from another computer. Once package downloads and installation are approved, install the dependencies into the project environment:
 
-```text
-STDIO DISCOVERY COMPLETE: 26 tools; no tools invoked.
+```powershell
+.\\.venv-mapcp\\Scripts\\python.exe -m pip install --only-binary=:all: -r .\\requirements.txt
 ```
 
-The number can change with the checkout. Discovery verifies local startup, client connection, and tool registration. It does not verify individual tool calls, GIS processing, browser approval, hosted agent behavior, or package delivery.
+If a compatible package is unavailable or you get a network or certificate error, stop and keep the error. Do not bypass certificate checks or switch to building GIS packages from source. You do not need to activate the environment or change PowerShell's execution policy for these commands.
 
-Use the explicit virtual-environment interpreter. Bare `python server.py` may select a different interpreter that cannot import project dependencies such as `pyproj`.
+#### 3\. Verify startup without Inspector
 
-### Optional: launch directly or connect another MCP client
-
-For a manual stdio launch:
-
-```bash
-./.venv-mapcp/bin/python server.py
+```powershell
+.\\.venv-mapcp\\Scripts\\python.exe .\\check\_mcp\_stdio.py
 ```
 
-The terminal may stay blank while the server waits for MCP messages. It does not print a URL or open a web page.
+Look for `STDIO DISCOVERY COMPLETE` and `no tools invoked`. The tool count can change with the checkout. This checks local startup and tool discovery, not forestry data access, mapping, or delivery. Stop here if you only need a startup check.
 
-For an interactive tool list, let a stdio-capable MCP client launch its own subprocess:
+#### 4\. Open MCP Inspector (optional)
 
-| Setting | Value |
-|---|---|
-| Transport | `stdio` |
-| Command | Absolute path to `.venv-mapcp/bin/python` |
-| Argument | Absolute path to `server.py` |
-| Working directory, if supported | Repository root |
+Use an approved Node.js version compatible with the approved Inspector release. Check that PowerShell can find both Node.js and npx:
 
-MCP Inspector is optional. It was not run on the development VM: Node.js and `npx` were unavailable, and the offered Node.js 16 package did not meet the Inspector requirements. If using Inspector, use an approved workstation with a compatible setup. Do not expose it publicly or disable its authentication.
-
-### Optional: try a read-only boundary search
-
-In the MCP client, select `find_bia_land_area_candidates` and pass:
-
-```json
-{"search_name": "Mescalero Apache"}
+```powershell
+node --version
+npx.cmd --version
 ```
 
-On a match, expect `candidates_found_review_required`, `candidate_count`, and candidate records. This queries a live public BIA service; do not expect a fixed number of records. A response of `not_found` or `source_failed` does not demonstrate retrieval of candidate records.
+Once the Inspector package download and launch are approved, run from the repository root:
 
-This call does not download geometry, select an analysis boundary, write an output artifact, or submit a LANDFIRE job. It requires network access. Neither November 18 stdio discovery run executed this call.
+```powershell
+$python = (Resolve-Path '.\\.venv-mapcp\\Scripts\\python.exe').Path
+$server = (Resolve-Path '.\\server.py').Path
+npx.cmd @modelcontextprotocol/inspector "$python" "$server"
+```
+
+If approval specifies an Inspector version, append `@<approved-version>` to the package name in the command, replacing the placeholder with the approved version. Let Inspector start MapCP. Keep PowerShell open. If the browser does not open, use the local URL printed in the terminal. In Inspector, connect using STDIO and open the Tools tab. Keep Inspector local, leave authentication enabled, and do not share the session URL or token.
 
 ## Tool guide
 
-The November 18 local runs discovered the tools below. This is a local inventory, not a verified list of tools attached to the hosted Orchestrate agent. Use the registered schemas for exact arguments and constraints. Follow the approval process before downloads, remote submissions, artifact writes, and delivery. A tool name beginning with `find`, `check`, or `inspect` does not guarantee that it is read-only.
+In Inspector, connect to the local server and select **Tools → List Tools**. Use the display titles to find tools and the callable names below to identify the exact operations. The tool list and input schemas from your running checkout take precedence if they differ from this guide. A listed tool is not necessarily enabled, configured, or verified end to end.
 
-| Stage | Tool | Purpose |
-|---|---|---|
-| Boundary discovery | `find_bia_land_area_candidates` | Searches public BIA land-area records by name without downloading geometry or saving an output file. |
-| Boundary discovery | `download_bia_land_area` | Downloads and saves the selected BIA reference geometry and its source record. |
-| Boundary discovery | `find_census_reservation_reference` | Retrieves and saves an exact-name Census comparison boundary and its source record. |
-| Boundary validation | `inspect_mapping_inputs` | Checks geometry, coordinate system, and acreage; writes a boundary-only GeoPackage and QC report. |
-| Imagery context | `inspect_naip_coverage` | Checks imagery service metadata and catalog overlap and saves a report without downloading imagery pixels. |
-| Imagery context | `download_naip_review_sample` | Saves a 1 km by 1 km imagery sample for visual review, not classification. |
-| Sample acquisition | `prepare_landfire_v2_sample_request` | Saves a draft LANDFIRE sample request without submitting it. |
-| Sample acquisition | `submit_landfire_v2_sample_job` | Submits the exact approved sample request to LANDFIRE. |
-| Sample acquisition | `recover_landfire_v2_job_manifest` | Rebuilds a local record for an already accepted LANDFIRE job without resubmitting it. |
-| Sample acquisition | `check_landfire_v2_sample_job` | Checks an existing remote job and saves a local status report. |
-| Sample acquisition | `collect_landfire_v2_sample_result` | Downloads and validates a completed sample bundle after approval. |
-| Sample mapping | `inspect_landfire_v2_cover_type_inputs` | Inspects collected vegetation bands and writes pre-classification reports. |
-| Sample mapping | `map_candidate_cover_types` | Applies an approved EVT crosswalk and writes candidate cover-type and forest-land rasters with supporting tables and methods. |
-| Boundary workflow | `prepare_full_boundary_mapping_request` | Writes preflight estimates and a draft request; does not execute acquisition or mapping. |
-| Boundary acquisition | `preview_boundary_source_submission` | Previews a proposed boundary-linked source submission. |
-| Boundary acquisition | `submit_boundary_source_job` | Submits an approved boundary-linked source request. |
-| Boundary acquisition | `check_boundary_source_job` | Checks the status of an existing boundary-linked source job. |
-| Boundary acquisition | `collect_boundary_source_result` | Collects and validates a completed boundary-linked source result. |
-| Configuration review | `review_candidate_source_configuration` | Inspects an existing acquisition and returns a draft configuration review. It does not approve the configuration. |
-| Configuration review | `request_candidate_configuration_review` | Requests browser review of a proposed configuration. Opening a review is not approval. |
-| Configuration review | `check_candidate_configuration_review` | Checks the state of an existing browser review. |
-| Boundary mapping | `preview_boundary_candidate_mapping` | Previews a mapping request without producing candidate layers. |
-| Boundary mapping | `create_boundary_candidate_mapping` | Runs candidate cover-type and companion forest-land mapping with reviewed inputs and configuration. |
-| Raw polygons | `create_candidate_cover_type_patches` | Writes raw connected same-class polygons, acreage, and QC from an existing candidate raster. |
-| Optional generalization | `generalize_candidate_cover_types` | Writes separate generalized review polygons under approved rules, preserving raw inputs, membership, and original-class composition. The polygons are not stands. |
-| Delivery | `export_arcgis_review_package` | Packages existing outputs for authorized delivery or renews a download link. Polygon-inclusive creation requires a matching raw-polygon run; omitting that run produces a raster-only intermediate package. |
+Listing tools does not run them. Review a tool's exact inputs and obtain the applicable approval before downloads, remote submissions, mapping runs, or output writes.
 
-These descriptions identify what each tool is for. They do not establish that full-boundary acquisition, mapping, polygon production, delivery, and ArcGIS Pro review have succeeded together.
+Keep a local run log. After each successful step, record the exact value and the field it came from. A job ID, directory ID, filename, and checksum are not interchangeable. If an input expects a filename or folder name, enter the name only, not an absolute path. In the tables, `request.` means the field is inside the tool's `request` object. Keep LFPS contact email, credentials, and signed download URLs out of the log.
 
-## Architecture and repository guide
+### 1 · Select and inspect the boundary
+
+* **Need a boundary?** Use 1.0 to find public BIA boundary candidates and 1.1 to download the selected reference geometry. Then run 1.2.
+* **Already have a project boundary shapefile?** Use 1.1b in a local Inspector session that launches `server.py` directly. Skip 1.0 and 1.1, then run 1.2 with the imported GeoJSON.
+
+|Step|Callable name|What it does|Save → use next|
+|-|-|-|-|
+|1.0 · Find BIA Boundary Candidates|`find\_bia\_land\_area\_candidates`|Searches public BIA boundary records by name.|Selected record's `object\_id` → `object\_id` in 1.1.|
+|1.1 · Download Selected BIA Boundary|`download\_bia\_land\_area`|Downloads the selected reference geometry.|Take the GeoJSON filename only from `boundary\_geojson` → `boundary\_filename` in 1.2.|
+|1.1b · Import Existing Project Boundary|`importExistingProjectBoundary`|Converts a local shapefile to a MapCP GeoJSON and saves a source record. No network access.|Returned `boundary\_filename` → `boundary\_filename` in 1.2.|
+|1.2 · Inspect Saved Boundary|`inspect\_mapping\_inputs`|Checks geometry, coordinate system, and acreage; writes a boundary-only GeoPackage and an inspection report.|After confirming the exact extent, use `boundary\_filename` → `request.boundary\_filename` in 3.0. For optional NAIP, also retain `boundary\_sha256` for `confirmNaipBoundary`. Do not substitute the GeoPackage for the GeoJSON.|
+
+#### Import an existing shapefile in Inspector
+
+In the repository root, create a `boundary\_intake` folder beside `server.py`. Keep each shapefile in its own subfolder, with its `.shp`, `.shx`, `.dbf`, and `.prj` files together. All four files must share the same base name.
 
 ```text
-Local MCP client (stdio)          watsonx Orchestrate (hosted MCP)
-              \                              /
-               +---- MapCP Python server ---+
-                             |
-                  Boundary and source inspection
-                             |
-                  Approved configuration and mapping
-                             |
-                  Candidate rasters and raw patches
-                             |
-                  Acreage, QC, provenance, review flags
-                             |
-                  Authorized review-package delivery
-                             |
-                  ArcGIS Pro professional review
+boundary\_intake/
+└── test\_boundary/
+    ├── test\_boundary.shp
+    ├── test\_boundary.shx
+    ├── test\_boundary.dbf
+    └── test\_boundary.prj
 ```
 
-Orchestrate is the conversational host, not the GIS engine. Its runtime skill guides tool use; it does not implement backend capabilities, authorize writes, or make files persistent. Repository code, the deployed image, registered schemas, and hosted agent and skill bindings are separate and must be verified independently.
+For this example, enter these fields in **1.1b Import Existing Project Boundary**:
 
-| Location | Purpose |
-|---|---|
-| `server.py` | MCP server, local stdio entry point, and tool integration |
-| `check_mcp_stdio.py` | Local startup and discovery without invoking tools |
-| `check_mcp_discovery.py`, `check_mcp_tool_calls.py` | Other developer diagnostics; inspect targets and side effects before running |
-| `server_http.py`, `Dockerfile`, `requirements-deploy.txt` | Hosted HTTP and container support |
-| `boundary_acquisition.py`, `boundary_service_contract.py` | Boundary-linked acquisition and service contracts |
-| `boundary_mapping_preflight.py`, `boundary_mapping.py` | Preflight and candidate boundary mapping |
-| `cover_scheme_models.py`, `cover_type_patches.py`, `cover_type_generalization.py` | Configuration models, raw connected polygons, and optional generalization |
-| `review_package.py`, `review_package_polygons.py`, `review_package_storage.py` | Package creation, polygon inclusion, and storage and delivery |
-| `orchestrate/`, `skills/` | Version-controlled agent and skill configuration; verify hosted bindings separately |
-| `tests/`, `docs/`, `project_data/` | Test code, project documentation, and selected reference and configuration materials |
+|Inspector field|Example|
+|-|-|
+|`boundary\_folder`|`test\_boundary`|
+|`source\_filename`|`test\_boundary.shp`|
+|`label`|`test\_boundary`|
 
-File presence does not prove that a capability is registered, deployed, callable, or evaluated.
+Enter the folder name and shapefile name separately, not a path. Use lowercase letters, digits, and underscores for the label. The source must contain exactly one valid polygon or multipolygon feature with a known coordinate system. The importer does not choose features, dissolve them, repair geometry, or guess a coordinate system. If the file contains multiple features, prepare the intended boundary in ArcGIS Pro before importing it. Keep intake files and generated boundary files out of Git.
 
-## Hosted deployment
+Run **1.2 Inspect Saved Boundary** with the exact returned `boundary\_filename`. For an imported shapefile, compare the inspected extent and acreage with the source in ArcGIS Pro before confirming the project boundary.
 
-The local stdio entry point is `server.py`. The hosted HTTP entry point is `server_http.py`. The hosted prototype uses IBM Code Engine, with container and dependency definitions in `Dockerfile` and `requirements-deploy.txt`. IBM watsonx Orchestrate can call the hosted service. A hosted account is not needed for the local discovery check.
+Neither a downloaded public reservation boundary nor an imported shapefile establishes authority or approves the area for mapping. Confirm the exact project boundary. Before a full-boundary run, inspect coverage, grid alignment, dimensions, service limits, and local compute and storage. If a limit blocks the run, do not silently shrink the boundary or substitute a sample.
 
-For hosted verification:
+### 2 · Optional NAIP imagery
 
-1. Confirm the intended Code Engine project, application, image digest, and revision receiving traffic. Do not infer what is deployed from the current Git branch.
-2. Verify the authenticated MCP endpoint, transport, and live tool schemas. App readiness does not establish that an MCP call or browser review works.
-3. Confirm the intended toolkit, agent, and runtime skill bindings in Orchestrate. Register only reviewed tools approved for the agent.
-4. Test a read-only call first. Record the actual tool invocation, response, and returned artifact identifiers. A chat response alone is not proof that a tool executed.
-5. Verify browser-review and package-export settings separately. Check authentication, approved storage and persistence, and access to existing inputs before separately approving consequential calls.
+Use NAIP for visual context, not classification unless a separate analytical use is approved. Skip this section if you only need candidate cover-type and forest-land maps. Catalog overlap, a completed download, and a verified tile inventory are not proof of complete imagery coverage.
 
-The November 18 flag listing is configuration evidence only. This README is not a verified redeployment procedure. Use the installed Agent Development Kit (ADK)'s supported syntax and approved deployment instructions. Do not use wildcard registration as a substitute for reviewing the tool list.
+#### Plan and download imagery
 
-## Mapping workflow and forestry safeguards
+In checkouts where both confirmation and estimation are labeled `2.1`, use the title or callable name to distinguish them.
 
-1. **Confirm the objective and boundary.** Record the approved analysis boundary and applicable forestry definitions. A public reservation boundary is a reference, not an automatic project boundary or proof of authority.
-2. **Inspect inputs and resources.** Check source dates, versions, coverage, coordinate reference system (CRS), resolution, alignment, NoData, expected dimensions, service limits, compute, and storage before a full-boundary run.
-3. **Review the configuration.** Approve the versioned cover scheme, crosswalk, forest-land policy, and processing settings. Carry exact identifiers between tools. A collection manifest, methods file, and raw-run directory are not interchangeable. Reuse suitable inputs rather than resubmitting when a reference is missing.
-4. **Map candidate cover types and forest land.** Report requested and processed extent, coverage gaps, and NoData. Do not substitute a sample or shrink the geography without approval. If tiling is needed, check alignment, gaps, overlaps, seams, and connected patches at tile edges.
-5. **Generate raw same-class polygons.** Use the approved connectivity. Check geometry, raster correspondence, acreage accounting, and boundary-cell treatment. Preserve review flags, parameters, source and configuration versions, and methods.
-6. **Package and review the outputs.** Validate layer completeness and run identity, verify transfer, and inspect the delivered layers in ArcGIS Pro. End users do not need QGIS.
+|Step or role|Callable name|What it does|Save → use next|
+|-|-|-|-|
+|2.0 · Inspect NAIP Availability|`inspectNaipAvailability`|Checks catalog overlap and imagery metadata and writes a local report without downloading imagery.|Keep the report and the inspected `boundary\_filename`.|
+|2.1 · Confirm Boundary for NAIP|`confirmNaipBoundary`|Records the operator's selection of the inspected boundary. Does not save a plan or approve a download.|After reviewing 1.2, enter its exact `boundary\_filename` and `boundary\_sha256` and confirm your selection. Save `confirmation\_id` for 2.2.|
+|2.1 · Estimate download|`estimateNaipDownload`|Estimates the tile workload and output size for USDA CONUS NAIP without saving a plan.|Keep the reviewed `boundary\_filename`, `resolution\_mode`, and `pixel\_size\_m` if applicable.|
+|2.2 · Save NAIP Download Plan|`saveNaipDownloadPlan`|Saves a draft for the operator-confirmed boundary. Requires `confirmation\_id`; does not approve execution.|Save the returned `plan\_id` and `sha256` together.|
+|Optional · Verify a Saved Plan|`reviewSavedNaipPlan`|Checks the saved draft and whether its boundary still matches.|Pass the saved values as `request.plan\_id` and `request.sha256`.|
+|2.4 · Check NAIP Plan Readiness|`checkNaipPlanReadiness`|Reports blockers for the saved plan. Does not start a download.|Pass the saved `sha256` as `request.expected\_sha256` with the same `plan\_id`.|
+|2.5 · Approve Saved NAIP Plan|`approveNaipDownloadPlan`|Records approval of the reviewed plan. Does not start a download.|Keep the same `plan\_id` and `expected\_sha256` for 2.6.|
+|2.6 · Start NAIP Download|`startNaipDownload`|Starts the approved USDA NAIP download in the background.|Keep the same `plan\_id` and `expected\_sha256` for progress checks.|
+|Status · Check Download Progress|`checkNaipDownloadProgress`|Reports local tile counts and the saved run status. Does not verify tile contents or coverage.|Reuse the saved plan ID and checksum; no new ID is needed.|
+|Recovery · Resume Stopped Download|`resumeNaipDownload`|Resumes a stopped approved run, reusing tiles that already verify.|Reuse the same plan ID and checksum. Do not create a new plan just to resume.|
 
-The demonstrated pilot used a LANDFIRE Existing Vegetation Type (EVT) crosswalk. LANDFIRE labels are modeled vegetation evidence, not field measurements of crown composition, basal area, productivity, or merchantability. Using Existing Vegetation Cover (EVC), Existing Vegetation Height (EVH), or disturbance history for classification requires separate approval and evidence that those inputs were used. National Agriculture Imagery Program (NAIP) imagery is visual context unless a separate analytical use is approved. A sample imagery download does not imply that a full-boundary mosaic is needed.
+`sha256` and `expected\_sha256` here refer to the same saved-plan checksum, not a completed-job or mosaic checksum.
 
-Preserve mixed, disturbed, transitional, conflicting, uncertain, and unknown-code areas under the approved rules. Unknown and NoData are not nonforest. Do not infer nonstocked assignments or invent confidence scores.
+#### Create a visual-review mosaic only if needed
 
-See the [Mescalero pilot definitions](docs/mescalero-cover-type-definitions.md). Do not transfer local policy to a different geography without approval or override approved woodland and NT/NW treatment because canopy is low. A newer filename does not establish crosswalk approval. Public Forest Inventory and Analysis (FIA) data may support regional plausibility, but altered public plot coordinates do not provide exact pixel- or stand-level reference labels. Source agreement and acreage closure are not independent accuracy.
+|Step|Callable name|What it does|Save → use next|
+|-|-|-|-|
+|2.7 · Preview Full Mosaic Inputs|`previewNaipReviewMosaic`|Checks local tiles against the saved plan without writing a TIFF. Does not certify boundary coverage.|Use `request.plan\_id` and `request.expected\_sha256`. Review the verified tile count and output name before approval.|
+|2.8 · Approve Full Mosaic|`approveNaipReviewMosaic`|Records approval for the exact reviewed inputs and output name. Does not create a TIFF.|Save `mosaic\_approval\_id` for 2.9.|
+|2.9 · Create Full Mosaic|`createNaipReviewMosaic`|Uses the local Windows ArcGIS Pro helper to create the approved TIFF. This is separate from the tile download.|Pass the same plan ID and checksum plus `request.mosaic\_approval\_id`. On success, use `mosaic\_filename` to locate the TIFF and open it in ArcGIS Pro for visual review.|
 
-### Optional generalization is not stand delineation
+Download progress is not mosaic progress. If mosaic creation times out or returns an uncertain result, check for an active ArcGIS process or partial output before retrying. Do not reuse a consumed mosaic approval or use a partial TIFF. Do not restart the tile download just to recover a mosaic.
 
-Keep the original candidate raster and raw patches. Generalize only when separately requested and approved. Retain raw-patch membership, original-class acreage and composition, processing parameters, and before-and-after QC.
+### 3 · Create candidate cover-type and forest-land maps
 
-The bounded Mescalero P/PJ trial uses shared-edge eligibility and a small-patch threshold of strictly less than 10,000 square meters. Verify the approved rules and implementation before use. Protected, isolated, or ineligible patches may remain below the threshold. A generalized polygon's display label does not determine the original class of every acre in that polygon. Generalized review polygons are not stands.
+Run this workflow after confirming the project boundary. The 2.x NAIP workflow is not required before 3.0.
 
-## Review-package delivery
+#### Prepare and collect LANDFIRE data
 
-The intended full-boundary ArcGIS Pro review package contains:
+|Step|Callable name|What it does|Save → use next|
+|-|-|-|-|
+|3.0|`prepareFullBoundaryMapping`|Checks the approved boundary and prepares a local LANDFIRE request. Does not submit it.|`artifacts.preparation\_directory` → `request.preparation\_directory` in 3.1 and 3.2.|
+|3.1|`previewVegetationDataRequest`|Shows the exact request, proposed limits, and request-bound token.|`summary.approval\_token` → `request.submission\_approval` in 3.2, only after human approval of that request.|
+|3.2|`submitVegetationDataRequest`|Submits one approved request and records the job locally.|`artifacts.acquisition\_directory` → `request.acquisition\_directory` for status and collection. Keep `job\_id` separately.|
+|3.2a|`checkVegetationDataJob`|Checks the submitted job and writes a local status report.|On successful completion, `artifacts.status\_report` → `request.status\_filename` in 3.3. Reuse the same acquisition directory.|
+|3.3|`collectVegetationData`|Downloads and validates the completed bundle after approval.|Keep the same acquisition directory for rules review and mapping. Continue only if the collection is usable for mapping.|
 
-- The validated analysis boundary and public reference information.
-- Candidate cover-type and candidate forest-land GeoTIFFs.
-- A GeoPackage of raw candidate cover-type polygons.
-- Cover-type and forest-land acreage tables, a class codebook, and review flags.
-- Source and configuration versions, processing parameters, methods, QC, limitations, and coverage information.
-- ArcGIS Pro opening instructions and a static map preview readable without GIS software.
-- Generalized polygons, membership and composition tables, and associated QC only when approved and completed.
+A preview token binds the request; it does not authorize submission. If a submission has an unknown outcome, do not submit again until you know whether a job was issued. Provide LFPS contact email only at runtime for an approved submission.
 
-Verify run identity, extent, and completeness before transfer. Do not silently omit required layers. A raster-only sample or export is an intermediate artifact, not the final package.
+#### Review and approve the cover-type rules
 
-Verify authorized access and retention separately from workstation transfer. In ArcGIS Pro, record the software version and inspect layer opening, geometry, attributes, class interpretation, NoData, acreage, and fragmentation. Record professional review findings separately from an informal opening check.
+1. In **3.3a**, `reviewProposedCoverTypeRules`, start with the completed `request.acquisition\_directory`. Leave the proposal unset to review the observed vegetation codes and starter rules. If exporting a workbook, review and confirm the exact write separately.
+2. If your local Inspector lists a **3.3b workbook import** step, use it to validate the edited workbook and save a draft review request. A workbook or draft request is not an approved crosswalk. For a proposal submitted directly in 3.3a, carry `source\_configuration.configuration\_sha256` into `request.proposal.source\_configuration\_sha256`.
+3. Review the exact draft and unresolved decisions before approval. If your checkout lists a **3.3c approval** step, use its displayed schema for the approved review. Otherwise, use the approved configuration workflow for that checkout. Do not proceed to 3.4 until you have an approved crosswalk filename that applies to the selected acquisition. Do not pass a workbook, draft filename, or review digest as `crosswalk\_filename`.
 
-See the [review-package delivery notes](docs/review-package-delivery.md).
+Use approved, versioned forestry definitions and crosswalks for the selected project. Do not reuse another project's rules without approval. LANDFIRE labels represent modeled vegetation, not measured species composition or stand attributes. Preserve uncertainty and report coverage gaps. Unknown and NoData are not nonforest.
 
-## Evaluation, tests, and reproducibility
+#### Preview, create, and package the maps
 
-The evaluation separates software regression tests, tool discovery, GIS consistency checks, hosted agent behavior, and workstation review. These checks answer different questions and should not be combined into a single pass rate.
+|Step|Callable name|What it does|Save → use next|
+|-|-|-|-|
+|3.4|`previewCandidateMapping`|Previews candidate acreage and patch counts using an explicitly selected approved crosswalk.|Returned preview directory ID → `request.preview\_directory` in 3.5. Keep the same `acquisition\_directory` and `crosswalk\_filename`.|
+|3.5|`createBoundaryCandidateMaps`|Writes clipped candidate cover-type and forest-land rasters and supporting tables.|Keep the exact methods JSON filename for 3.6 and packaging.|
+|3.6|`createRawCoverTypePolygons`|Creates raw connected same-class polygons and QC; also attempts to create an editable FileGDB.|Keep `raw\_run\_id` for the matching raw-polygon run and `output\_directory` to locate local files. For hosted export, pass `raw\_run\_id` as `request.raw\_run\_directory`, not the output path.|
+|3.7 · Hosted export|`exportArcGisProReviewPackage`|Builds a ZIP and uploads it to configured private storage when enabled and approved. Omitting the raw-polygon run produces a raster-only intermediate.|Pass the exact `request.methods\_filename` and matching `request.raw\_run\_directory`. Keep `package\_id` for link renewal and the ZIP SHA-256 for integrity verification. Do not retain the signed URL in the run log.|
+|3.7a · Build Local ArcGIS Pro Review Package|`buildLocalArcGisReviewPackage`|Packages existing outputs locally without uploading them. Use this route for local review when it is listed in your Inspector session.|Use the displayed input schema to select the methods record and matching raw-polygon run. On success, open the returned ZIP location, extract the package, and follow `OPEN\_IN\_ARCGIS\_PRO.md`.|
 
-### Focused regression tests
+Local MCP does not make hosted export a local-only action. Approve the exact package inputs and the transfer before using 3.7. Hosted export is not a prerequisite for local ArcGIS Pro review. If packaging fails, inspect the failure and reuse suitable completed outputs; do not rerun classification just to rebuild a package.
 
-On November 18, the integration working tree later committed as `2819d94` reported 231 passed in 5.25 seconds, with no skips reported. The tested modules covered browser configuration review, source configuration, explicit crosswalk selection, boundary export integration, context storage, polygon-inclusive packaging, and raw cover-type polygons. The run used Python `3.12.15` from the existing VM environment. It did not exercise the live Orchestrate agent, conduct a hosted Pechanga review, or demonstrate full-boundary delivery.
+Generalization is optional and requires separate approval. Keep the raw patches, original-class acreage and composition, membership, processing parameters, and before-and-after QC. Neither raw nor generalized polygons are stands.
 
-To repeat the focused selection from the repository root using a verified environment:
+### Alternate and diagnostic tools
 
-```bash
-./.venv-mapcp/bin/python -B -m pytest -q -rs -p no:cacheprovider \
-  tests/test_configuration_browser.py \
-  tests/test_source_configuration_workflow.py \
-  tests/test_explicit_crosswalk_selection.py \
-  tests/test_boundary_export_integration.py \
-  tests/test_review_package_context_storage.py \
-  tests/test_review_package_polygons.py \
-  tests/test_cover_type_patches.py
-```
+Use these only when they appear in your running checkout and match the job you need to do.
 
-To request the broader suite:
+|Callable name|What it does|What to keep straight|
+|-|-|-|
+|`recoverLandfireJobRecord`|Recreates a local record for an already-issued LFPS job without contacting the service.|Takes `prepared\_request\_filename` and `job\_id`. It is not a substitute for full-boundary recovery.|
+|`inspectLandfireMappingInputs`|Inspects a compatible existing LFPS v2 collection for observed vegetation codes, alignment, and NoData. Does not classify.|Uses `collection\_manifest\_filename`; save the inspection report and code inventory for review.|
+|`mapFromLandfireCollection`|Creates candidate rasters from a compatible existing LFPS v2 collection and an approved crosswalk.|Uses `collection\_manifest\_filename`; retain the generated methods JSON filename. This is an alternate route, not a required step after 3.5.|
 
-```bash
-./.venv-mapcp/bin/python -m pytest
-```
+## Review the delivered maps in ArcGIS Pro
 
-The second command is not a claim that the full suite passed on this integration. For each run, record the command, commit, environment, runtime, pass/fail/skip counts, and skip reasons. Label synthetic fixtures and simulated service or storage failures. A skipped GIS test does not establish that the corresponding GIS behavior passed.
+A complete handoff includes the approved boundary and coverage information, both candidate rasters, raw connected same-class polygons in a GeoPackage, acreage summaries, review flags, a class codebook, sources and configuration, quality-control results, methods, limitations, and opening instructions. Check any companion files against the same run; do not assume every supporting artifact is in the ZIP. A raster-only export is an intermediate output.
 
-### GIS and delivery evaluation
+1. Confirm the intended reviewer can access the package. For hosted delivery, share the temporary link only through an authorized channel. If renewal is needed, approve it separately and use the original `package\_id` rather than rebuilding the maps.
+2. Verify the ZIP checksum when provided, extract the package, and follow its ArcGIS Pro opening instructions. Open both candidate rasters and the raw polygon layer. A file path or a successful download alone does not verify delivery.
+3. Verify that the layers belong to the same run and cover the approved extent, or report where coverage is missing. Inspect class interpretation, NoData, polygon attributes, and acreage. Record the ArcGIS Pro version and review findings.
 
-The November 18 Mescalero rehearsal used the existing candidate raster as the reference for polygon QC. The checks covered geometry, GeoPackage read-back, conversion back to raster, acreage closure by class, and unchanged inputs. The comparison with the November 16 patch count was separate. These checks establish agreement with the input raster, not classification accuracy, stand validity, or geographic completeness across an approved boundary.
+Agreement with source data and balanced acreage are not independent validation of classification accuracy. Outputs are preliminary planning aids, not field inventory, final management classes, or evidence of Tribal approval, ownership, trust status, or legal access.
 
-For delivery, record package integrity, authorized access, workstation transfer, ArcGIS Pro opening, and professional review separately. The November 16 opening check does not apply to the November 18 GeoPackage. No independent classification-accuracy estimate is claimed.
+!\[Mescalero pilot candidate cover-type patches in ArcGIS Pro](docs/images/mescalero-arcgis-pro-preview.png)
 
-## Security and operating boundaries
+*Mescalero pilot preview. Raw candidate patches are review units, not stands or field-verified cover types.*
 
-- Use approved public government data only. Keep culturally sensitive locations, nonpublic plots, sensitive Tribal information, credentials, and runtime-only LANDFIRE Product Service (LFPS) contact email out of Git, logs, screenshots, and published artifacts.
-- Accept valid contact email addresses for approved LFPS submissions without requiring a particular domain. Use the address only at runtime for the explicitly approved submission; do not persist it.
-- Use allowlisted HTTPS, bounded requests and retries, safe extraction, validated identifiers, and controlled artifact references. Do not expose arbitrary shell, code, SQL, URLs, buckets, or filesystem paths through MCP.
-- Bind consequential actions to actual approval controls and exact reviewed inputs. A runtime skill, enabled feature flag, or agent-authored confirmation is not proof of enforced per-call approval.
-- Verify browser review and export separately. The flags do not establish valid authentication, durable storage, or successful delivery. Signed download URLs are temporary bearer credentials; share them only for authorized delivery and redact them from evidence.
-- Treat Cloud Shell, the VM, the hosted container, and the workstation as separate filesystems unless a supported storage or transfer arrangement has been verified. Do not assume container artifacts survive replacement.
+## For contributors
 
-Outputs do not establish ownership, trust status, jurisdiction, legal access, commercial status, Tribal approval, or management authority.
+* [Repository working instructions](AGENTS.md) — start here before changing the code or documentation.
+* [Project specification](docs/project-specification.md) — operational scope, forestry guardrails, and delivery acceptance criteria.
 
-## Documentation and license
+Use approved public data only. Keep credentials, signed download URLs, nonpublic plots, sensitive Tribal information, and runtime-only LANDFIRE contact email out of Git and run logs. Keep local boundary intake files and run-bound crosswalks and approval records out of Git. Confirm applicable license and redistribution terms before public release.
 
-Start with [AGENTS.md](AGENTS.md) and the [project specification](docs/project-specification.md). Read the applicable pilot definitions before changing forestry rules and the [review-package delivery notes](docs/review-package-delivery.md) before changing export or storage. Dated checkpoints describe what was observed at the time, not what has since been deployed or verified.
+## Project history
 
-Confirm the project license and applicable third-party code and data redistribution terms before public release.
+The project began at the 2026 GSA MCP Hackathon, which ended November 20. Current development focuses on a practical local workflow for Tribal and BIA foresters.
